@@ -9,8 +9,15 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QThread>
 #include <QUrl>
+
+#ifdef __APPLE__
+#include <curl/curl.h>
+#include <string>
+#include <thread>
+#endif
 
 #include "rc_client.h"
 #include "rc_consoles.h"
@@ -323,6 +330,76 @@ void RetroAchievements::submitRequest(const rc_api_request_t* request,
     rc_client_get_user_agent_clause(client, agent, sizeof(agent));
     const QByteArray userAgent = QByteArray("RetroArch/1.19.1 (Linux) melonDS DS/" MELONDS_VERSION " ") + agent;
 
+#ifdef __APPLE__
+    const QByteArray urlUtf8 = url.toUtf8();
+    const QByteArray ctUtf8 = (contentType.isEmpty() ? QStringLiteral("application/x-www-form-urlencoded") : contentType).toUtf8();
+    QPointer<RetroAchievements> self(this);
+
+    std::thread([self, urlUtf8, post, ctUtf8, isPost, userAgent, callback, userdata]() {
+        CURL* curl = curl_easy_init();
+        std::string body;
+        long httpCode = 0;
+        char errBuf[CURL_ERROR_SIZE] = {0};
+        CURLcode res = CURLE_FAILED_INIT;
+
+        if (curl)
+        {
+            struct curl_slist* headers = nullptr;
+            curl_easy_setopt(curl, CURLOPT_URL, urlUtf8.constData());
+            curl_easy_setopt(curl, CURLOPT_USERAGENT, userAgent.constData());
+            curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+            curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+            curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errBuf);
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,
+                +[](char* ptr, size_t size, size_t nmemb, void* ud) -> size_t {
+                    auto* out = static_cast<std::string*>(ud);
+                    out->append(ptr, size * nmemb);
+                    return size * nmemb;
+                });
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+
+            if (isPost)
+            {
+                const QByteArray ctHeader = QByteArray("Content-Type: ") + ctUtf8;
+                headers = curl_slist_append(headers, ctHeader.constData());
+                curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDS, post.constData());
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(post.size()));
+            }
+
+            res = curl_easy_perform(curl);
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+            if (headers)
+                curl_slist_free_all(headers);
+            curl_easy_cleanup(curl);
+        }
+
+        if (!self)
+            return;
+
+        QMetaObject::invokeMethod(self, [self, res, err = std::string(errBuf), body, httpCode, callback, userdata]() {
+            if (!self)
+                return;
+            rc_api_server_response_t response;
+            std::memset(&response, 0, sizeof(response));
+
+            if (res != CURLE_OK)
+            {
+                const char* msg = err.empty() ? curl_easy_strerror(res) : err.c_str();
+                response.body = msg;
+                response.body_length = std::strlen(msg);
+                response.http_status_code = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+            }
+            else
+            {
+                response.body = body.data();
+                response.body_length = body.size();
+                response.http_status_code = static_cast<int>(httpCode);
+            }
+            callback(&response, userdata);
+        }, Qt::QueuedConnection);
+    }).detach();
+#else
     // QNetworkAccessManager lives in the thread that created this object (the GUI thread).
     QMetaObject::invokeMethod(this, [=]() {
         QNetworkRequest req{QUrl(url)};
@@ -365,4 +442,5 @@ void RetroAchievements::submitRequest(const rc_api_request_t* request,
             reply->deleteLater();
         });
     }, Qt::QueuedConnection);
+#endif
 }
