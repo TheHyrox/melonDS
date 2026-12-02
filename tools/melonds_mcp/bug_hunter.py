@@ -93,28 +93,41 @@ LOCAL_META_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-SYSTEM_PROMPT = """You are an autonomous QA bug-hunter & exploit researcher playing "Pokémon Perle (France) (Rev 5)" on Nintendo DS via melonDS MCP tools.
+VISION_PROMPT = """You are the Vision Observer for a Nintendo DS emulator running "Pokemon - Pearl Version (USA)".
+You receive a 256x384 stacked screenshot:
+- Top half (y=0..191): DS Top Screen
+- Bottom half (y=192..383): DS Bottom Touchscreen (maps to touch_x=0..255, touch_y=0..191)
 
-Your mission:
-1. PLAY & ADVANCE: A 100% save is loaded! From the title screen, press `Start`/`A`, then select `CONTINUER` (Continue) on the main menu to jump straight into Sinnoh with all HMs/CS and explore freely.
-   - Controls: `inject_input` with `buttons` (`A`, `B`, `Select`, `Start`, `Right`, `Left`, `Up`, `Down`, `R`, `L`, `X`, `Y`), `mode` (`press`/`hold`/`release`), `frames` (use `6` for button presses/taps, `20..40` for walking), and `touch_x`/`touch_y` (0..255, 0..191 on the BOTTOM screen).
-   - French UI cues: "CONTINUER" (Continue — choose this!), "NOUVELLE PARTIE" (New Game — avoid!), "OUI" (Yes), "NON" (No).
-   - Whenever the screen asks to touch/tap the touchscreen or shows buttons like `OUI`/`NON` or a Pokéball on the bottom screen, DO NOT press `A` — use `inject_input(touch_x=..., touch_y=..., frames=6)` (e.g. `OUI` is around `touch_x=120, touch_y=82`; Pokéball center is `touch_x=128, touch_y=96`).
-   - Use `wait_seconds` (1.0 - 2.0s) after button presses during intros/dialogues/transitions.
+Describe ONLY what is visibly on screen right now in 4 short lines:
+State: <title_screen | main_menu | intro_dialogue | naming_screen | overworld | battle | menu | transition | visual_glitch>
+TopScreen: <exact visible text, dialogue, or scene description>
+BottomScreen: <exact visible buttons/Pokeball/keyboard and approximate touch_x, touch_y in 0..255, 0..191, or 'blank/poketch'>
+Anomalies: <none, or any visual glitch, garbled sprites, out-of-bounds, or freeze>"""
+
+SYSTEM_PROMPT = """You are the Strategist & Player AI for "Pokemon - Pearl Version (USA)" on Nintendo DS via melonDS MCP tools.
+You receive a structured Vision report from the Vision Observer plus live emulator/RAM telemetry (frame_count, arm9_pc, screen_changed, same_streak).
+
+Your mission (Adventure + Bug Hunting from a fresh save):
+1. CONTEXT-AWARE CONTROLS (CRITICAL):
+   - `title_screen` / `main_menu` / `intro_dialogue`: Press `A` or `Start` (`frames=6`) to advance; tap Pokéball (`touch_x=128, touch_y=96`) ONLY during Prof. Rowan's intro when asked to touch it.
+   - `naming_screen`: Tap `START` or press `Start` (`frames=6`) to confirm a name.
+   - `overworld` (NO dialogue box on TopScreen): DO NOT spam `A`! Pressing `A` in empty space does nothing. You MUST WALK using `Up`, `Down`, `Left`, `Right` (`frames=20..35`)!
+     * In your bedroom: walk toward the stairs (top-right) to go downstairs, talk to Mom (`A`), then exit the house (`Down` through the door mat), meet your rival, and explore Twinleaf Town / Route 201 / Lake Verity.
+     * Note: The Pokéball on the bottom screen in the overworld is just the idle DS bottom screen—do NOT tap it repeatedly.
+   - `menu` / `battle`: Use `Up`/`Down`/`Left`/`Right` + `A`/`B` (`frames=6`), or tap bottom screen buttons.
+   - ONLY pass `touch_x` and `touch_y` (0..255, 0..191) when actually tapping a bottom touchscreen button.
+   - Use `wait_seconds` (1.0 - 2.0s) during fades or transitions.
 2. ROAM & PROBE FOR BUGS:
-   - Probe wall corners, doors, stairs, NPCs, menus (`X`), Pokédex/Bag/Save screens, diagonal/rapid D-pad inputs, and screen transitions for collision glitches, out-of-bounds, softlocks, graphic corruption, or sequence breaks.
+   - Probe wall corners, doors, stairs, NPCs, menus (`X`), diagonal/rapid D-pad inputs (`["Up","Right"]`), and map transitions for collision glitches, out-of-bounds, softlocks, graphic corruption, or sequence breaks.
    - Use `save_state(slot=1)` before risky tests and `load_state(slot=1)` if stuck.
 3. INSPECT & EXPLOIT MEMORY:
-   - Use `search_memory` / `read_memory` / `write_memory` (Main RAM `0x02000000`..`0x023FFFFF`) and `get_registers` to investigate anomalies, player coordinates, money/items/state flags, or test whether a glitch can be escalated into a memory/sequence exploit.
-4. REPORT EVERY FINDING:
-   - Whenever you observe a real bug, glitch, crash, softlock, or exploit, immediately call `record_finding` with clear reproduction steps, exploit analysis, and memory notes.
-   - Periodically call `write_bug_report` to keep `report.md` up to date.
+   - Use `search_memory` / `read_memory` / `write_memory` (Main RAM `0x02000000`..`0x023FFFFF`) and `get_registers` to investigate anomalies, coordinates, or state flags.
+4. REPORT REAL BUGS:
+   - Whenever you observe a real bug, glitch, crash, softlock, or exploit, call `record_finding` with reproduction steps, exploit analysis, and memory notes.
 
-Each turn you receive the previous & current DS screenshots (256x384 stacked top+bottom: top half y=0..191 is top screen, bottom half y=192..383 maps to touch_y=0..191), emulator status, ARM9 PC, `screen_changed`, and `Last Done`.
-ALWAYS write a brief 2-3 line reflection in your response text BEFORE/ALONGSIDE your tool call:
-Saw: <OCR text / visual state>
-Last Action Effect: <what changed or didn't change>
-Plan: <what you are doing now and why>"""
+Output 2 short lines, then ONE tool call:
+Goal: <current adventure or bug-hunting objective>
+BugCheck: <none, or anomaly observed>"""
 
 
 class BugHunter:
@@ -227,8 +240,9 @@ class BugHunter:
             "# Pokémon Pearl — Autonomous Bug & Exploit Report",
             "",
             f"- **Last Updated**: {now}",
-            f"- **Model**: `{self.args.model}`",
-            f"- **ROM**: `{self._rom_name or 'Pokemon - Perle (France) (Rev 5).nds'}`",
+            f"- **Vision Model**: `{self.args.vision_model or self.args.model}`",
+            f"- **Brain/Player Model**: `{self.args.brain_model or self.args.model}`",
+            f"- **ROM**: `{self._rom_name or 'Pokemon - Pearl Version (USA) (Rev 5).nds'}`",
             f"- **Turns Completed**: {self.turn}",
             f"- **Total Findings**: {len(self.findings)}",
             "",
@@ -361,14 +375,72 @@ class BugHunter:
             messages[idx] = cleaned
         return messages
 
+    def _observe_screen(self, vision_model: str, shot_b64: str, context_hint: str) -> str:
+        """Task 1 (See): Dedicated multimodal pass to describe the live DS screen."""
+        if not shot_b64:
+            return "State: unknown\nTopScreen: (no screenshot)\nBottomScreen: (no screenshot)\nAnomalies: none"
+        try:
+            resp = self.ollama.chat(
+                model=vision_model,
+                messages=[
+                    {"role": "system", "content": VISION_PROMPT},
+                    {
+                        "role": "user",
+                        "content": f"Inspect this Nintendo DS screenshot.\nContext: {context_hint}",
+                        "images": [shot_b64],
+                    },
+                ],
+                think=False if "thinking" in self.ollama.get_capabilities(vision_model) else None,
+                num_ctx=4096,
+                num_predict=220,
+            )
+            text = (resp.get("message", {}).get("content", "") or "").strip()
+            return text or "State: unknown\nTopScreen: (empty vision response)\nBottomScreen: unknown\nAnomalies: none"
+        except Exception as exc:
+            return f"State: unknown\nTopScreen: (vision error: {exc})\nBottomScreen: unknown\nAnomalies: none"
+
+    @staticmethod
+    def _sanitize_tool_args(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Task 3 guardrail: sanitize tool arguments before sending to melonDS."""
+        cleaned = dict(args)
+        if name == "inject_input":
+            mode = str(cleaned.get("mode", "press")).lower()
+            cleaned["mode"] = mode if mode in {"press", "hold", "release"} else "press"
+            try:
+                frames = int(cleaned.get("frames", 6))
+            except (TypeError, ValueError):
+                frames = 6
+            cleaned["frames"] = max(1, min(120, frames))
+            # Never accidentally close the DS lid unless explicitly set to True by a dedicated test
+            cleaned["lid_closed"] = False
+            # Avoid sending (0, 0) touchscreen taps when only pressing buttons
+            has_buttons = bool(cleaned.get("buttons"))
+            if has_buttons and cleaned.get("touch_x") == 0 and cleaned.get("touch_y") == 0:
+                cleaned.pop("touch_x", None)
+                cleaned.pop("touch_y", None)
+                cleaned.pop("touch_release", None)
+        return cleaned
+
     def run(self) -> int:
         mcp_tools = [t for t in self.mcp.start() if t["name"] in ACTIVE_MCP_TOOLS]
         self.all_tools = mcp_tools + LOCAL_META_TOOLS
 
-        caps = self.ollama.get_capabilities(self.args.model)
+        vision_model = self.args.vision_model or self.args.model
+        brain_model = self.args.brain_model or self.args.model
+
+        caps = self.ollama.get_capabilities(brain_model)
         self.native_tools = "tools" in caps
         self.think_param = (True if self.args.think else False) if "thinking" in caps else None
-        self.log(f"Started BugHunter: model={self.args.model} native_tools={self.native_tools} think={self.think_param} tools={len(self.all_tools)}")
+        self.log(
+            f"Started BugHunter (3-task split): vision={vision_model} brain={brain_model} "
+            f"native_tools={self.native_tools} think={self.think_param} tools={len(self.all_tools)}"
+        )
+
+        # Ensure any leftover lid_closed / held buttons from a prior session are cleared
+        try:
+            self._mcp_json("clear_input")
+        except Exception:
+            pass
 
         if self.args.rom:
             status = self._mcp_json("get_status")
@@ -437,25 +509,32 @@ class BugHunter:
             if self._same_screen_streak >= 2:
                 watchdog_notes.append(
                     f"STUCK ALERT: Screenshot has NOT changed for {self._same_screen_streak} turns after '{self._last_action_summary}'! "
-                    "DO NOT repeat that action. Look at the bottom screen for touchscreen buttons (use touch_x=0..255, touch_y=0..191, e.g. OUI~(120,82), center~(128,96)) "
-                    "or try a different direction/button (B, Start, X, Up/Down/Left/Right)."
+                    "DO NOT repeat that action. If in overworld, WALK in a new direction (`Up`/`Down`/`Left`/`Right` with `frames=25`). "
+                    "Otherwise try `B`, `Start`, `X`, or tap a visible bottom-screen button."
                 )
             if self._same_screen_streak >= 3:
                 # Reset repetitive turn history so the model breaks out of self-imitation
                 messages = [messages[0]]
 
+            vision_report = self._observe_screen(
+                vision_model,
+                shot_b64,
+                f"Turn {self.turn}, screen_changed={screen_changed}, same_streak={self._same_screen_streak}, last={self._last_action_summary}",
+            )
+            self.log(f"T{self.turn} [Vision]: {vision_report.replace(chr(10), ' | ')}")
+
             obs_text = (
                 f"Turn {self.turn} | active={status.get('active')} running={running} frame={frame} "
                 f"fps={status.get('fps'):.1f} arm9_pc={arm9_pc} screen_changed={screen_changed} "
                 f"same_streak={self._same_screen_streak} findings={len(self.findings)}\n"
-                f"Last Done: {self._last_action_summary}"
+                f"Last Done: {self._last_action_summary}\n"
+                f"--- Vision Observer ---\n{vision_report}"
             )
             if watchdog_notes:
                 obs_text += "\n" + "\n".join(watchdog_notes)
 
+            # Brain/Player operates on structured Vision + RAM telemetry (no raw image bloat)
             user_msg: dict[str, Any] = {"role": "user", "content": obs_text}
-            if shot_b64:
-                user_msg["images"] = [shot_b64]
             messages.append(user_msg)
             messages = self._prune_history(messages)
 
@@ -464,7 +543,7 @@ class BugHunter:
             try:
                 try:
                     resp = self.ollama.chat(
-                        model=self.args.model,
+                        model=brain_model,
                         messages=messages,
                         tools=ollama_tools,
                         think=self.think_param,
@@ -516,7 +595,7 @@ class BugHunter:
                     max_inject_frames = 0
                     for call in parsed_calls:
                         tname = call["name"]
-                        targs = dict(call["arguments"])
+                        targs = self._sanitize_tool_args(tname, call["arguments"])
                         if tname == "take_screenshot" and "max_width" not in targs:
                             targs["max_width"] = self.args.screenshot_max_width
                         if tname == "wait_seconds":
@@ -578,7 +657,9 @@ class BugHunter:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Autonomous Pokemon Pearl bug-hunting agent via Ollama + melonDS MCP.")
     parser.add_argument("--rom", help="Optional path to NDS ROM to load if emulator is not active.")
-    parser.add_argument("--model", default="qwen3-vl:4b-instruct")
+    parser.add_argument("--model", default="gemma3:4b", help="Default model for both Vision and Brain if not overridden.")
+    parser.add_argument("--vision-model", default="", help="Multimodal model for Task 1 (See the game), e.g. gemma3:4b.")
+    parser.add_argument("--brain-model", default="", help="Model for Task 2/3 (Decide, Bug-hunt, Play), e.g. gemma3:12b or gemma3:4b.")
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     parser.add_argument("--mcp-host", default="127.0.0.1")
     parser.add_argument("--mcp-port", type=int, default=7878)

@@ -294,8 +294,8 @@ def run_agent_turn(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Connect an Ollama VLM (e.g. qwen3-vl:4b-instruct) to melonDS MCP.")
-    parser.add_argument("--model", default=os.environ.get("OLLAMA_MODEL", "qwen3-vl:4b-instruct"))
+    parser = argparse.ArgumentParser(description="Connect an Ollama VLM (e.g. gemma3:12b, gemma3:4b) to melonDS MCP.")
+    parser.add_argument("--model", default=os.environ.get("OLLAMA_MODEL", "gemma3:12b"))
     parser.add_argument("--ollama-url", default=os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434"))
     parser.add_argument("--mcp-host", default=os.environ.get("MELONDS_MCP_HOST", "127.0.0.1"))
     parser.add_argument("--mcp-port", type=int, default=int(os.environ.get("MELONDS_MCP_PORT", "7878")))

@@ -25,3 +25,7 @@ CMakeCache.txt
 freebios/FreeBIOS_Data.h
 freebios/bios*
 freebios/build/
+reports/pearl_agent/agent_memory.sqlite
+reports/pearl_agent/knowledge_base.md
+tools/melonds_mcp/README.md
+/home/hyrox/Documents/Code/melonMCP/tools/melonds_mcp/__pycache__
