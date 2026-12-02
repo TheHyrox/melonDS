@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""
+Hybrid Multi-Instance Swarm Launcher for Pokémon Pearl.
+
+Spawns N headless melonDS instances on consecutive MCP ports (isolated per-worker
+ROM symlink + .sav copy), launches 1 VLM brain (`play_agent.py`) and N-1 fast
+non-LLM explorer workers (`fast_explorer.py`) sharing one SQLite Knowledge Base.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOLS_DIR = Path(__file__).resolve().parent
+DEFAULT_ROM = REPO_ROOT / "Pokemon - Pearl Version (USA) (Rev 5).nds"
+DEFAULT_STATE_DIR = REPO_ROOT / "reports" / "pearl_swarm"
+
+
+def _find_melonds_bin() -> str:
+    env_bin = os.environ.get("MELONDS_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for candidate in (REPO_ROOT / "build" / "melonDS", REPO_ROOT / "build" / "melonDS.exe"):
+        if candidate.is_file():
+            return str(candidate)
+    found = shutil.which("melonDS")
+    if found:
+        return found
+    raise FileNotFoundError("Could not locate melonDS binary; set MELONDS_BIN or build melonDS first.")
+
+
+def _prepare_worker_rom(rom_path: Path, worker_dir: Path) -> Path:
+    worker_dir.mkdir(parents=True, exist_ok=True)
+    dst_rom = worker_dir / rom_path.name
+    if not dst_rom.exists():
+        os.symlink(rom_path.resolve(), dst_rom)
+    src_sav = rom_path.with_suffix(".sav")
+    dst_sav = dst_rom.with_suffix(".sav")
+    if src_sav.is_file():
+        if not dst_sav.exists() or src_sav.stat().st_mtime > dst_sav.stat().st_mtime:
+            shutil.copy2(src_sav, dst_sav)
+    return dst_rom
+
+
+def _wait_for_port(host: str, port: int, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.5):
+                return
+        except OSError:
+            time.sleep(0.2)
+    raise TimeoutError(f"Timed out waiting for melonDS MCP port {host}:{port}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Launch 1 VLM brain + N-1 fast explorer workers on headless melonDS.")
+    parser.add_argument("--workers", type=int, default=2, help="Total melonDS instances (1 VLM + N-1 fast explorers).")
+    parser.add_argument("--base-port", type=int, default=7878)
+    parser.add_argument("--rom", default=str(DEFAULT_ROM))
+    parser.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
+    parser.add_argument("--model", default=os.environ.get("OLLAMA_MODEL", "qwen3-vl:4b"))
+    parser.add_argument("--headless", action="store_true", default=True, help="Run melonDS with QT_QPA_PLATFORM=offscreen.")
+    parser.add_argument("--gui", action="store_true", help="Disable offscreen mode and show melonDS windows.")
+    parser.add_argument("--no-screenshot", action="store_true", help="Run VLM in RAM-only mode.")
+    parser.add_argument("--savestate", help="Optional .ml1 savestate to load into every worker on startup.")
+    args = parser.parse_args()
+
+    rom_path = Path(args.rom).resolve()
+    if not rom_path.is_file():
+        raise FileNotFoundError(f"ROM not found: {rom_path}")
+
+    state_dir = Path(args.state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    shared_db = state_dir / "agent_memory.sqlite"
+    melonds_bin = _find_melonds_bin()
+
+    procs: list[subprocess.Popen[Any]] = []
+    stop_requested = False
+
+    def _handle_sig(_s: int, _f: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    try:
+        emu_env = os.environ.copy()
+        if args.headless and not args.gui:
+            emu_env.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+        # 1. Spawn N melonDS instances
+        savestate_path = str(Path(args.savestate).resolve()) if args.savestate else None
+        if savestate_path and not Path(savestate_path).is_file():
+            raise FileNotFoundError(f"Savestate not found: {savestate_path}")
+
+        sys.path.insert(0, str(TOOLS_DIR))
+        from server import EmulatorClient
+
+        for idx in range(args.workers):
+            port = args.base_port + idx
+            wdir = state_dir / f"worker_{idx}"
+            wrom = _prepare_worker_rom(rom_path, wdir)
+            proc = subprocess.Popen(
+                [melonds_bin, "--mcp-port", str(port), str(wrom)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=emu_env,
+            )
+            procs.append(proc)
+            _wait_for_port("127.0.0.1", port)
+            if savestate_path:
+                time.sleep(0.3)
+                EmulatorClient("127.0.0.1", port).call("load_state", {"path": savestate_path})
+                print(f"[swarm] melonDS worker_{idx} listening on 127.0.0.1:{port} (loaded {Path(savestate_path).name})")
+            else:
+                print(f"[swarm] melonDS worker_{idx} listening on 127.0.0.1:{port} (pid={proc.pid})")
+
+        # 2. Spawn VLM brain on worker_0
+        vlm_cmd = [
+            sys.executable,
+            str(TOOLS_DIR / "play_agent.py"),
+            "--model", args.model,
+            "--mcp-port", str(args.base_port),
+            "--worker-id", "vlm-0",
+            "--memory-db", str(shared_db),
+            "--savestate-dir", str(state_dir / "worker_0" / "savestates"),
+            "--vis-html", str(state_dir / "map_view.html"),
+            "--fast-forward",
+            "--verbose",
+        ]
+        if args.no_screenshot:
+            vlm_cmd.append("--no-screenshot")
+        procs.append(subprocess.Popen(vlm_cmd))
+        print(f"[swarm] VLM brain (vlm-0) started on port {args.base_port}")
+
+        # 3. Spawn N-1 FastExplorerWorkers
+        for idx in range(1, args.workers):
+            port = args.base_port + idx
+            wid = f"fast-{idx}"
+            fast_cmd = [
+                sys.executable,
+                str(TOOLS_DIR / "fast_explorer.py"),
+                "--mcp-port", str(port),
+                "--worker-id", wid,
+                "--memory-db", str(shared_db),
+                "--savestate-dir", str(state_dir / f"worker_{idx}" / "savestates"),
+            ]
+            procs.append(subprocess.Popen(fast_cmd))
+            print(f"[swarm] FastExplorer ({wid}) started on port {port}")
+
+        print(f"[swarm] Running {args.workers} workers sharing {shared_db}. Press Ctrl+C to stop.")
+        while not stop_requested:
+            time.sleep(1.0)
+        return 0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+        for p in procs:
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

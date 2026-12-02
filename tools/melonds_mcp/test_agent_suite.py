@@ -32,6 +32,7 @@ from pokemon_pearl_ram import (
     PokemonPearlRAMReader,
     decrypt_gen4_pkm,
     encrypt_gen4_pkm,
+    render_local_ascii_map,
 )
 from watchdog import ProgressWatchdog
 
@@ -211,6 +212,22 @@ def test_ram_reader_and_pkm_decryption() -> None:
     mcp.write_u8(base + profile.party_count_offset, 1)
     mcp.write_ram(base + profile.party_data_offset, raw_pkm)
 
+    # Map events (1 bg interactable, 1 npc, 1 warp)
+    bg_ptr = base + 0x24000
+    obj_ptr = base + 0x24100
+    warp_ptr = base + 0x24200
+    mcp.write_ram(
+        base + profile.map_events_offset,
+        struct.pack("<8I", 1, 1, 1, 0, bg_ptr, obj_ptr, warp_ptr, 0),
+    )
+    mcp.write_ram(bg_ptr, struct.pack("<HHIIIH2x", 6, 0, 10, 18, 0, 0))
+    obj_buf = bytearray(32)
+    struct.pack_into("<H", obj_buf, 0, 1)
+    struct.pack_into("<H", obj_buf, 0x0A, 100)
+    struct.pack_into("<HH", obj_buf, 0x18, 13, 18)
+    mcp.write_ram(obj_ptr, bytes(obj_buf))
+    mcp.write_ram(warp_ptr, struct.pack("<HHHHI", 14, 18, 414, 1, 0))
+
     st1 = reader.read_state()
     assert st1.game_loaded is True
     assert st1.ui_state == "overworld"
@@ -218,6 +235,11 @@ def test_ram_reader_and_pkm_decryption() -> None:
     assert st1.overworld["badges"] == ["Coal", "Forest"]
     assert st1.party[0]["species"] == "Piplup"
     assert st1.story_flags_count == 4
+    assert len(st1.map_events["warps"]) == 1 and st1.map_events["warps"][0]["dest_map_name"] == "Player's House 1F"
+    assert len(st1.map_events["npcs"]) == 1 and st1.map_events["npcs"][0]["x"] == 13
+    assert len(st1.map_events["interactables"]) == 1 and st1.map_events["interactables"][0]["x"] == 10
+    ascii_map = render_local_ascii_map(st1, visited_tiles={(12, 17)}, blocked_tiles={(11, 18)})
+    assert "@" in ascii_map and "W" in ascii_map and "N" in ascii_map and "I" in ascii_map and "#" in ascii_map and "." in ascii_map
     assert "Twinleaf Town" in st1.to_summary()
 
     # Battle state
@@ -323,6 +345,18 @@ def test_action_macros() -> None:
                 pass
         ts = macros.tap_screen(300, -10)
         assert ts["tapped"] == {"x": 255, "y": 0}
+
+        # enter_warp: stepping onto (2, 1) from (2, 0) triggers map change 301 -> 331
+        def sim_warp(args: dict[str, Any]) -> None:
+            sim_step(args)
+            cx = struct.unpack("<h", mcp.ram[base - 0x02000000 + profile.x_offset : base - 0x02000000 + profile.x_offset + 2])[0]
+            cy = struct.unpack("<h", mcp.ram[base - 0x02000000 + profile.y_offset : base - 0x02000000 + profile.y_offset + 2])[0]
+            if (cx, cy) == (2, 1):
+                mcp.write_u16(base + profile.map_id_offset, 331)
+
+        mcp.on_inject = sim_warp
+        ew = macros.enter_warp(2, 0)
+        assert ew["warped"] is True and ew["to_map"] == 331
         mem.close()
     print("[PASS] ActionMacros (move_steps, A* navigate_to, press_sequence, tap_screen) tests")
 
@@ -400,12 +434,88 @@ def test_watchdog_and_agent_loop() -> None:
     print("[PASS] Watchdog & PlayAgent end-to-end turn + reflection tests")
 
 
+def test_multi_worker_fast_explorer_and_visualizer() -> None:
+    from fast_explorer import FastExplorerWorker
+    from map_visualizer import write_map_html
+
+    with tempfile.TemporaryDirectory() as td:
+        db_path = Path(td) / "shared.sqlite"
+        m1 = MemoryStore(db_path, worker_id="vlm-0")
+        m2 = MemoryStore(db_path, worker_id="fast-1")
+        try:
+            m1.update_goal("Beat Roark", "Go to Oreburgh")
+            m2.update_goal("Explore Sinnoh", "Map Route 201")
+            assert m1.get_scratchpad()["current_goal"] == "Beat Roark"
+            assert m2.get_scratchpad()["current_goal"] == "Explore Sinnoh"
+
+            m1.record_visited_tile(415, 4, 6, 1)
+            assert m1.get_visited_stats()["unique_tiles"] == 1
+            assert m2.get_visited_stats()["unique_tiles"] == 0
+
+            m2.mark_blocked_tile(415, 5, 6)
+            assert (5, 6) in m1.get_blocked_tiles(415)
+
+            mcp = FakeMCPClient()
+            profile = PearlMemoryProfile()
+            base = 0x02200000
+            mcp.write_u32(profile.base_ptr_addr, base)
+            mcp.write_u16(base + profile.map_id_offset, 415)
+            mcp.write_s16(base + profile.x_offset, 6)
+            mcp.write_s16(base + profile.y_offset, 6)
+            warp_ptr = base + 0x24200
+            mcp.write_ram(base + profile.map_events_offset, struct.pack("<8I", 0, 0, 1, 0, 0, 0, warp_ptr, 0))
+            mcp.write_ram(warp_ptr, struct.pack("<HHHHI", 8, 4, 414, 1, 0))
+
+            lib = GameLibrary(memory_store=m2)
+            reader = PokemonPearlRAMReader(mcp, library=lib, profile=profile)
+            macros = ActionMacros(mcp, reader, m2, frame_sleep=0.0)
+            wd = ProgressWatchdog(mcp, m2, savestate_dir=Path(td) / "states")
+            explorer = FastExplorerWorker(mcp, reader, macros, lib, m2, wd, rng_seed=42)
+            info = explorer.step(1)
+            assert info["worker_id"] == "fast-1"
+            assert len(m1.search_knowledge("Player's House 1F")) == 1
+
+            # Visualizer HTML + RAM-only play_agent turn
+            vis_path = Path(td) / "map_view.html"
+            ollama = FakeOllamaClient([
+                {"tool_calls": [{"function": {"name": "wait_seconds", "arguments": {"seconds": 0.2}}}]},
+            ])
+            wd1 = ProgressWatchdog(mcp, m1, savestate_dir=Path(td) / "states1")
+            res_turn = run_single_turn(
+                turn=1,
+                ollama=ollama,  # type: ignore[arg-type]
+                mcp=mcp,
+                ram_reader=reader,
+                macros=ActionMacros(mcp, reader, m1, frame_sleep=0.0),
+                library=GameLibrary(memory_store=m1),
+                memory=m1,
+                watchdog=wd1,
+                model="mock-text",
+                native_tools=True,
+                use_screenshot=False,
+                vis_html_path=vis_path,
+            )
+            assert "wait_seconds" in res_turn["outcome"]
+            assert "images" not in ollama.requests[-1][-1]
+            assert vis_path.is_file()
+            html_text = vis_path.read_text(encoding="utf-8")
+            assert "<svg" in html_text and "Map 415" in html_text
+
+            out_direct = write_map_html(Path(td) / "direct.html", state=reader.read_state(), memory=m1)
+            assert out_direct.is_file()
+        finally:
+            m1.close()
+            m2.close()
+    print("[PASS] Multi-worker MemoryStore, FastExplorerWorker, RAM-only mode & MapVisualizer tests")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
     test_memory_store_and_library()
     test_action_macros()
     test_watchdog_and_agent_loop()
+    test_multi_worker_fast_explorer_and_visualizer()
     return 0
 
 

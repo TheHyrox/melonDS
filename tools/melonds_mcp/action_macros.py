@@ -290,6 +290,50 @@ class ActionMacros:
             "reason": "arrived" if cur_pos == (target_x, target_y) else "max_steps_reached",
         }
 
+    def enter_warp(
+        self,
+        target_x: int,
+        target_y: int,
+        max_steps: int = 30,
+        turn_num: int = 0,
+    ) -> dict[str, Any]:
+        """Walk onto a warp/stairs/door tile (x, y) and take the extra step into it to trigger the map transition."""
+        state = self.ram.read_state()
+        if not state.game_loaded or state.ui_state != "overworld":
+            return {"warped": False, "reason": f"not_in_overworld:{state.ui_state}"}
+
+        start_map = int(state.overworld["map_id"])
+        nav = self.navigate_to(target_x, target_y, max_steps=max_steps, turn_num=turn_num)
+        after_nav = self.ram.read_state()
+        if after_nav.game_loaded and int(after_nav.overworld["map_id"]) != start_map:
+            return {
+                "warped": True,
+                "from_map": start_map,
+                "to_map": int(after_nav.overworld["map_id"]),
+                "to_map_name": after_nav.overworld.get("map_name"),
+            }
+        if not nav.get("arrived"):
+            return {"warped": False, "reason": nav.get("reason", "could_not_reach_warp")}
+
+        # Gen 4 doors/stairs often trigger 1 tile past the visual mat (e.g. Down for doors, Right/Left/Up for stairs).
+        opposite = {"Down": "Up", "Up": "Down", "Left": "Right", "Right": "Left"}
+        for dname in ("Down", "Right", "Left", "Up"):
+            res = self.move_steps(dname, count=1, turn_num=turn_num)
+            if "map_changed" in res.get("stopped_reason", ""):
+                cur = self.ram.read_state()
+                return {
+                    "warped": True,
+                    "direction": dname,
+                    "from_map": start_map,
+                    "to_map": int(cur.overworld["map_id"]) if cur.game_loaded else None,
+                    "to_map_name": cur.overworld.get("map_name") if cur.game_loaded else None,
+                }
+            if res.get("steps_completed", 0) > 0:
+                # Stepped onto open floor instead of warp; step back to the warp mat
+                self.move_steps(opposite[dname], count=1, turn_num=turn_num)
+
+        return {"warped": False, "reason": "warp_not_triggered"}
+
     def press_sequence(
         self,
         buttons: list[str],

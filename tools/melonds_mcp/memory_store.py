@@ -31,24 +31,39 @@ class MemoryStore:
         self,
         db_path: str | Path,
         markdown_export_path: str | Path | None = None,
+        worker_id: str = "default",
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.worker_id = worker_id.strip() or "default"
         self.markdown_export_path = (
             Path(markdown_export_path)
             if markdown_export_path is not None
             else self.db_path.with_name("knowledge_base.md")
         )
-        self.conn = sqlite3.connect(str(self.db_path))
+        self.conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA busy_timeout=5000")
         self._init_schema()
 
+    def _table_has_column(self, table: str, col: str) -> bool:
+        cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        return col in cols
+
     def _init_schema(self) -> None:
+        # Migrate legacy single-worker tables if present
+        for tbl in ("scratchpad", "visited_tiles", "turns"):
+            exists = self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+            ).fetchone()
+            if exists and not self._table_has_column(tbl, "worker_id"):
+                self.conn.execute(f"DROP TABLE {tbl}")
+
         self.conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS scratchpad (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
+                worker_id TEXT PRIMARY KEY,
                 current_goal TEXT NOT NULL,
                 sub_goal TEXT NOT NULL,
                 last_actions_json TEXT NOT NULL,
@@ -75,12 +90,13 @@ class MemoryStore:
             );
 
             CREATE TABLE IF NOT EXISTS visited_tiles (
+                worker_id TEXT NOT NULL,
                 map_id INTEGER NOT NULL,
                 x INTEGER NOT NULL,
                 y INTEGER NOT NULL,
                 first_seen_turn INTEGER NOT NULL,
                 visit_count INTEGER NOT NULL DEFAULT 1,
-                PRIMARY KEY (map_id, x, y)
+                PRIMARY KEY (worker_id, map_id, x, y)
             );
 
             CREATE TABLE IF NOT EXISTS blocked_tiles (
@@ -92,7 +108,8 @@ class MemoryStore:
             );
 
             CREATE TABLE IF NOT EXISTS turns (
-                turn INTEGER PRIMARY KEY,
+                worker_id TEXT NOT NULL,
+                turn INTEGER NOT NULL,
                 timestamp REAL NOT NULL,
                 map_id INTEGER,
                 x INTEGER,
@@ -101,17 +118,18 @@ class MemoryStore:
                 progress_score REAL NOT NULL,
                 action_name TEXT NOT NULL,
                 action_args_json TEXT NOT NULL,
-                outcome TEXT NOT NULL
+                outcome TEXT NOT NULL,
+                PRIMARY KEY (worker_id, turn)
             );
             """
         )
         now = _utc_now()
         self.conn.execute(
             """
-            INSERT OR IGNORE INTO scratchpad (id, current_goal, sub_goal, last_actions_json, updated_at)
-            VALUES (1, ?, ?, '[]', ?)
+            INSERT OR IGNORE INTO scratchpad (worker_id, current_goal, sub_goal, last_actions_json, updated_at)
+            VALUES (?, ?, ?, '[]', ?)
             """,
-            ("Progress through Pokémon Pearl", "Explore current area and advance story", now),
+            (self.worker_id, "Progress through Pokémon Pearl", "Explore current area and advance story", now),
         )
         self.conn.commit()
 
@@ -122,9 +140,11 @@ class MemoryStore:
 
     def get_scratchpad(self) -> dict[str, Any]:
         row = self.conn.execute(
-            "SELECT current_goal, sub_goal, last_actions_json, updated_at FROM scratchpad WHERE id = 1"
+            "SELECT current_goal, sub_goal, last_actions_json, updated_at FROM scratchpad WHERE worker_id = ?",
+            (self.worker_id,),
         ).fetchone()
         return {
+            "worker_id": self.worker_id,
             "current_goal": row["current_goal"],
             "sub_goal": row["sub_goal"],
             "last_actions": json.loads(row["last_actions_json"]),
@@ -136,8 +156,8 @@ class MemoryStore:
         new_goal = current_goal.strip() if current_goal else cur["current_goal"]
         new_sub = sub_goal.strip() if sub_goal else cur["sub_goal"]
         self.conn.execute(
-            "UPDATE scratchpad SET current_goal = ?, sub_goal = ?, updated_at = ? WHERE id = 1",
-            (new_goal, new_sub, _utc_now()),
+            "UPDATE scratchpad SET current_goal = ?, sub_goal = ?, updated_at = ? WHERE worker_id = ?",
+            (new_goal, new_sub, _utc_now(), self.worker_id),
         )
         self.conn.commit()
         return self.get_scratchpad()
@@ -153,8 +173,8 @@ class MemoryStore:
         })
         actions = actions[-10:]
         self.conn.execute(
-            "UPDATE scratchpad SET last_actions_json = ?, updated_at = ? WHERE id = 1",
-            (json.dumps(actions, separators=(",", ":")), _utc_now()),
+            "UPDATE scratchpad SET last_actions_json = ?, updated_at = ? WHERE worker_id = ?",
+            (json.dumps(actions, separators=(",", ":")), _utc_now(), self.worker_id),
         )
         self.conn.commit()
 
@@ -278,33 +298,48 @@ class MemoryStore:
     def record_visited_tile(self, map_id: int, x: int, y: int, turn: int) -> bool:
         """Record a visited tile. Returns True if this is the first time visiting it."""
         existing = self.conn.execute(
-            "SELECT visit_count FROM visited_tiles WHERE map_id = ? AND x = ? AND y = ?",
-            (map_id, x, y),
+            "SELECT visit_count FROM visited_tiles WHERE worker_id = ? AND map_id = ? AND x = ? AND y = ?",
+            (self.worker_id, map_id, x, y),
         ).fetchone()
         if existing:
             self.conn.execute(
-                "UPDATE visited_tiles SET visit_count = visit_count + 1 WHERE map_id = ? AND x = ? AND y = ?",
-                (map_id, x, y),
+                "UPDATE visited_tiles SET visit_count = visit_count + 1 WHERE worker_id = ? AND map_id = ? AND x = ? AND y = ?",
+                (self.worker_id, map_id, x, y),
             )
             self.conn.commit()
             return False
         self.conn.execute(
-            "INSERT INTO visited_tiles (map_id, x, y, first_seen_turn, visit_count) VALUES (?, ?, ?, ?, 1)",
-            (map_id, x, y, turn),
+            "INSERT INTO visited_tiles (worker_id, map_id, x, y, first_seen_turn, visit_count) VALUES (?, ?, ?, ?, ?, 1)",
+            (self.worker_id, map_id, x, y, turn),
         )
         self.conn.commit()
         return True
 
     def get_visited_stats(self) -> dict[str, int]:
         row = self.conn.execute(
-            "SELECT COUNT(*) AS tiles, COUNT(DISTINCT map_id) AS maps FROM visited_tiles"
+            "SELECT COUNT(*) AS tiles, COUNT(DISTINCT map_id) AS maps FROM visited_tiles WHERE worker_id = ?",
+            (self.worker_id,),
         ).fetchone()
         return {"unique_tiles": int(row["tiles"]), "unique_maps": int(row["maps"])}
+
+    def get_visited_tiles(self, map_id: int) -> set[tuple[int, int]]:
+        rows = self.conn.execute(
+            "SELECT x, y FROM visited_tiles WHERE worker_id = ? AND map_id = ?",
+            (self.worker_id, map_id),
+        ).fetchall()
+        return {(int(r["x"]), int(r["y"])) for r in rows}
 
     def mark_blocked_tile(self, map_id: int, x: int, y: int) -> None:
         self.conn.execute(
             "INSERT OR REPLACE INTO blocked_tiles (map_id, x, y, updated_at) VALUES (?, ?, ?, ?)",
             (map_id, x, y, _utc_now()),
+        )
+        self.conn.commit()
+
+    def unmark_blocked_tile(self, map_id: int, x: int, y: int) -> None:
+        self.conn.execute(
+            "DELETE FROM blocked_tiles WHERE map_id = ? AND x = ? AND y = ?",
+            (map_id, x, y),
         )
         self.conn.commit()
 
@@ -330,10 +365,11 @@ class MemoryStore:
         self.conn.execute(
             """
             INSERT OR REPLACE INTO turns
-            (turn, timestamp, map_id, x, y, ui_state, progress_score, action_name, action_args_json, outcome)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (worker_id, turn, timestamp, map_id, x, y, ui_state, progress_score, action_name, action_args_json, outcome)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                self.worker_id,
                 turn,
                 time.time(),
                 map_id,
@@ -352,9 +388,9 @@ class MemoryStore:
         rows = self.conn.execute(
             """
             SELECT turn, map_id, x, y, ui_state, progress_score, action_name, action_args_json, outcome
-            FROM turns ORDER BY turn DESC LIMIT ?
+            FROM turns WHERE worker_id = ? ORDER BY turn DESC LIMIT ?
             """,
-            (limit,),
+            (self.worker_id, limit),
         ).fetchall()
         out = [dict(r) for r in reversed(rows)]
         for row in out:

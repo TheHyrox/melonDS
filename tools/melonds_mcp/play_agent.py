@@ -33,7 +33,12 @@ from ollama_agent import (
     mcp_tools_to_ollama,
     parse_prompt_tool_calls,
 )
-from pokemon_pearl_ram import PearlGameState, PearlMemoryProfile, PokemonPearlRAMReader
+from pokemon_pearl_ram import (
+    PearlGameState,
+    PearlMemoryProfile,
+    PokemonPearlRAMReader,
+    render_local_ascii_map,
+)
 from watchdog import ProgressWatchdog, WatchdogTick
 
 DEFAULT_STATE_DIR = Path(__file__).resolve().parents[2] / "reports" / "pearl_agent"
@@ -62,6 +67,19 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 "y": {"type": "integer", "description": "Target Y coordinate."},
                 "max_steps": {"type": "integer", "description": "Maximum steps to attempt (1..60, default 30)."},
                 "run": {"type": "boolean", "description": "Hold B to run (default false)."},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "enter_warp",
+        "description": "Navigate to a Warp/Stairs/Door tile (W) at (x, y) and automatically take the extra step into it to change maps.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "description": "Warp tile X coordinate."},
+                "y": {"type": "integer", "description": "Warp tile Y coordinate."},
+                "max_steps": {"type": "integer", "description": "Maximum steps to attempt (1..60, default 30)."},
             },
             "required": ["x", "y"],
         },
@@ -174,11 +192,13 @@ Before every turn, you receive:
 3. Your persistent Scratchpad (goals + last 10 actions) and relevant Long-Term Knowledge.
 
 ## How to Play Efficiently
+- In the overworld, you receive an ASCII Local Map (`@`=You, `W`=Warp/Stairs/Door, `N`=NPC, `I`=Interactable, `#`=Blocked, `.`=Visited, `?`=Unexplored) plus exact `(x, y)` coordinates for every Warp, NPC, and Interactable!
+- To leave a room or building, call `enter_warp(x, y)` on a `W` (stairs/door) tile — it walks onto the mat and takes the extra step into the stairs/door to trigger the map change. To talk to an NPC (`N`) or inspect an object (`I`), walk next to it and press `A`.
 - Use `move_steps` or `navigate_to(x, y)` in the overworld instead of pressing one tile at a time.
 - Use `press_sequence` to advance dialogue (`["A"]` or `["A", "A"]`) or navigate menus.
 - In battles, use `check_type_matchup` or `search_library` to pick super-effective moves and avoid 0x/0.5x moves.
 - Save important discoveries with `save_knowledge` and keep your goal current with `update_goal`.
-- Always call at least one tool each turn so the game progresses."""
+- Keep your internal reasoning brief (1–3 short sentences) and ALWAYS call a tool immediately."""
 
 
 def dispatch_agent_tool(
@@ -205,6 +225,13 @@ def dispatch_agent_tool(
             target_y=int(args["y"]),
             max_steps=int(args.get("max_steps", 30)),
             run=bool(args.get("run", False)),
+            turn_num=turn_num,
+        )
+    if name == "enter_warp":
+        return macros.enter_warp(
+            target_x=int(args["x"]),
+            target_y=int(args["y"]),
+            max_steps=int(args.get("max_steps", 30)),
             turn_num=turn_num,
         )
     if name == "press_sequence":
@@ -277,11 +304,21 @@ def build_turn_prompt(
         "",
         "## RAM JSON",
         state.to_json(),
+    ]
+    if state.game_loaded and state.ui_state == "overworld" and cur_map is not None:
+        ascii_map = render_local_ascii_map(
+            state,
+            visited_tiles=memory.get_visited_tiles(int(cur_map)),
+            blocked_tiles=memory.get_blocked_tiles(int(cur_map)),
+        )
+        lines.extend(["", "## Local Map", ascii_map])
+
+    lines.extend([
         "",
         "## Scratchpad",
         f"- Goal: {pad['current_goal']}",
         f"- Sub-Goal: {pad['sub_goal']}",
-    ]
+    ])
     if pad["last_actions"]:
         recent = ", ".join(f"T{a['turn']}:{a['action']}->{a['outcome'][:60]}" for a in pad["last_actions"][-5:])
         lines.append(f"- Recent Actions: {recent}")
@@ -420,8 +457,10 @@ def run_single_turn(
     model: str,
     native_tools: bool,
     screenshot_max_width: int = 256,
+    use_screenshot: bool = True,
     think: bool | None = None,
     num_predict: int = 2048,
+    vis_html_path: str | Path | None = None,
     verbose: bool = False,
 ) -> dict[str, Any]:
     """Execute one complete Perceive -> Watchdog -> (Reflect) -> Think -> Act -> Record turn."""
@@ -444,10 +483,25 @@ def run_single_turn(
 
     sys_content = BASE_SYSTEM_PROMPT if native_tools else build_prompt_tool_system(AGENT_TOOLS)
     user_prompt = build_turn_prompt(turn=turn, state=state, tick=tick, memory=memory)
-    shot_b64 = _capture_screenshot_b64(mcp, screenshot_max_width)
+    shot_b64 = _capture_screenshot_b64(mcp, screenshot_max_width) if (use_screenshot or vis_html_path) else None
+
+    if vis_html_path:
+        try:
+            from map_visualizer import write_map_html
+
+            write_map_html(
+                vis_html_path,
+                state=state,
+                memory=memory,
+                screenshot_b64=shot_b64,
+                turn=turn,
+                progress_score=tick.progress_score,
+            )
+        except Exception:
+            pass
 
     user_msg: dict[str, Any] = {"role": "user", "content": user_prompt}
-    if shot_b64:
+    if use_screenshot and shot_b64:
         user_msg["images"] = [shot_b64]
 
     messages: list[dict[str, Any]] = [
@@ -554,12 +608,16 @@ def main() -> int:
     parser.add_argument("--mcp-port", type=int, default=int(os.environ.get("MELONDS_MCP_PORT", "7878")))
     parser.add_argument("--max-turns", type=int, default=0, help="Max turns to run (0 = run indefinitely).")
     parser.add_argument("--memory-db", default=str(DEFAULT_STATE_DIR / "agent_memory.sqlite"))
+    parser.add_argument("--worker-id", default="default", help="Unique worker ID for shared SQLite memory.")
     parser.add_argument("--savestate-dir", default=str(DEFAULT_STATE_DIR / "savestates"))
     parser.add_argument("--savestate-interval", type=float, default=60.0)
     parser.add_argument("--stuck-turns", type=int, default=40)
     parser.add_argument("--reflect-every", type=int, default=50)
     parser.add_argument("--screenshot-max-width", type=int, default=256)
-    parser.add_argument("--num-predict", type=int, default=2048, help="Max tokens per Ollama response (keep >=1024 for thinking VLMs).")
+    parser.add_argument("--no-screenshot", action="store_true", help="RAM-only mode (do not send screenshots to Ollama).")
+    parser.add_argument("--fast-forward", action="store_true", help="Enable melonDS fast-forward + shorter macro waits.")
+    parser.add_argument("--vis-html", help="Optional HTML file path to write the live AI map overlay each turn.")
+    parser.add_argument("--num-predict", type=int, default=4096, help="Max tokens per Ollama response (keep >=2048 for thinking VLMs).")
     parser.add_argument("--tool-mode", choices=["auto", "native", "prompt"], default="auto")
     parser.add_argument("--think", action="store_true")
     parser.add_argument("--profile", help="Optional JSON file overriding PearlMemoryProfile offsets.")
@@ -575,7 +633,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
 
-    memory = MemoryStore(args.memory_db)
+    memory = MemoryStore(args.memory_db, worker_id=args.worker_id)
     library = GameLibrary(memory_store=memory)
     profile = PearlMemoryProfile.from_json(args.profile) if args.profile else PearlMemoryProfile()
     ollama = OllamaClient(args.ollama_url)
@@ -583,12 +641,17 @@ def main() -> int:
 
     try:
         mcp.start()
+        if args.fast_forward:
+            try:
+                mcp.call_tool("set_speed", {"fast_forward": True, "limit_fps": False})
+            except Exception:
+                pass
         caps = ollama.get_capabilities(args.model)
         native_tools = ("tools" in caps) if args.tool_mode == "auto" else (args.tool_mode == "native")
         think_param: bool | None = (True if args.think else False) if "thinking" in caps else None
 
         ram_reader = PokemonPearlRAMReader(mcp, library=library, profile=profile)
-        macros = ActionMacros(mcp, ram_reader, memory)
+        macros = ActionMacros(mcp, ram_reader, memory, frame_sleep=0.004 if args.fast_forward else 1.0 / 60.0)
         watchdog = ProgressWatchdog(
             mcp,
             memory,
@@ -619,8 +682,10 @@ def main() -> int:
                 model=args.model,
                 native_tools=native_tools,
                 screenshot_max_width=args.screenshot_max_width,
+                use_screenshot=not args.no_screenshot,
                 think=think_param,
                 num_predict=args.num_predict,
+                vis_html_path=args.vis_html,
                 verbose=args.verbose,
             )
             print(

@@ -211,22 +211,23 @@ def decode_badges(bitmask: int) -> list[str]:
 
 @dataclass
 class PearlMemoryProfile:
-    """RAM addresses and relative offsets for Pokémon Pearl (USA, APAE)."""
+    """RAM addresses and relative offsets for Pokémon Pearl (USA, APAE Rev 5)."""
 
     base_ptr_addr: int = 0x02106FC0
-    map_id_offset: int = 0x127C
-    x_offset: int = 0x1284
-    y_offset: int = 0x1288
-    z_offset: int = 0x128C
-    facing_offset: int = 0x12A4
-    party_count_offset: int = 0xD2AC
-    party_data_offset: int = 0xD2B0
-    money_offset: int = 0x249A0
-    badges_offset: int = 0x249AA
-    event_flags_offset: int = 0x252B4
+    map_id_offset: int = 0x144C
+    x_offset: int = 0x1454
+    y_offset: int = 0x1458
+    facing_offset: int = 0x24A5C
+    z_offset: int = 0x1460
+    party_count_offset: int = 0x02A8
+    party_data_offset: int = 0x02AC
+    money_offset: int = 0x028C
+    badges_offset: int = 0x0296
+    event_flags_offset: int = 0x0FB0
     event_flags_len: int = 64
-    dialogue_active_offset: int = 0x26C00
-    menu_active_offset: int = 0x26C04
+    map_events_offset: int = 0x23CA0
+    dialogue_active_offset: int | None = None
+    menu_active_offset: int | None = None
     in_battle_offset: int = 0x28588
     enemy_pkm_offset: int = 0x285B0
 
@@ -249,6 +250,9 @@ class PearlGameState:
     overworld: dict[str, Any] = field(default_factory=dict)
     party: list[dict[str, Any]] = field(default_factory=list)
     battle: dict[str, Any] = field(default_factory=lambda: {"active": False})
+    map_events: dict[str, list[dict[str, Any]]] = field(
+        default_factory=lambda: {"warps": [], "npcs": [], "interactables": []}
+    )
     story_flags_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
@@ -290,7 +294,65 @@ class PearlGameState:
                 )
             else:
                 lines.append("Battle: active (opponent data pending)")
+
+        warps = self.map_events.get("warps") or []
+        npcs = self.map_events.get("npcs") or []
+        inter = self.map_events.get("interactables") or []
+        if warps:
+            w_str = ", ".join(f"({w['x']},{w['y']})->{w['dest_map_name']}" for w in warps[:8])
+            lines.append(f"Warps/Stairs/Doors: {w_str}")
+        if npcs:
+            n_str = ", ".join(f"NPC#{n['id']}@({n['x']},{n['y']})" for n in npcs[:8])
+            lines.append(f"NPCs: {n_str}")
+        if inter:
+            i_str = ", ".join(f"({it['x']},{it['y']})" for it in inter[:10])
+            lines.append(f"Interactables: {i_str}")
         return "\n".join(lines)
+
+
+def render_local_ascii_map(
+    state: PearlGameState,
+    visited_tiles: set[tuple[int, int]] | None = None,
+    blocked_tiles: set[tuple[int, int]] | None = None,
+    radius_x: int = 7,
+    radius_y: int = 5,
+) -> str:
+    """Render a compact ASCII local grid centered on the player's (x, y)."""
+    if not state.game_loaded:
+        return "(no map loaded)"
+
+    px = int(state.overworld.get("x", 0))
+    py = int(state.overworld.get("y", 0))
+    visited = visited_tiles or set()
+    blocked = blocked_tiles or set()
+
+    warp_coords = {(int(w["x"]), int(w["y"])) for w in (state.map_events.get("warps") or [])}
+    npc_coords = {(int(n["x"]), int(n["y"])) for n in (state.map_events.get("npcs") or [])}
+    inter_coords = {(int(it["x"]), int(it["y"])) for it in (state.map_events.get("interactables") or [])}
+
+    rows: list[str] = []
+    for y in range(py - radius_y, py + radius_y + 1):
+        cells: list[str] = []
+        for x in range(px - radius_x, px + radius_x + 1):
+            pos = (x, y)
+            if pos == (px, py):
+                ch = "@"
+            elif pos in warp_coords:
+                ch = "W"
+            elif pos in npc_coords:
+                ch = "N"
+            elif pos in inter_coords:
+                ch = "I"
+            elif pos in blocked:
+                ch = "#"
+            elif pos in visited:
+                ch = "."
+            else:
+                ch = "?"
+            cells.append(ch)
+        rows.append(f"y={y:>3}: " + " ".join(cells))
+    legend = "Legend: @=You W=Warp/Stairs/Door N=NPC I=Interactable #=Blocked .=Visited ?=Unexplored"
+    return "\n".join(rows + [legend])
 
 
 def _is_valid_ds_ram_ptr(ptr: int) -> bool:
@@ -352,6 +414,64 @@ class PokemonPearlRAMReader:
             return self.library.get_map_name(map_id)
         return f"Map#{map_id}"
 
+    def _read_map_events(self, header_addr: int) -> dict[str, list[dict[str, Any]]]:
+        events: dict[str, list[dict[str, Any]]] = {"warps": [], "npcs": [], "interactables": []}
+        try:
+            hdr = self._read_bytes(header_addr, 32)
+            bg_n, obj_n, warp_n, _coord_n, bg_p, obj_p, warp_p, _coord_p = struct.unpack("<8I", hdr)
+        except Exception:
+            return events
+
+        if 1 <= warp_n <= 64 and _is_valid_ds_ram_ptr(warp_p):
+            try:
+                raw = self._read_bytes(warp_p, warp_n * 12)
+                for i in range(warp_n):
+                    wx, wy, dest_map, _dest_warp, _ = struct.unpack_from("<HHHHI", raw, i * 12)
+                    if wx < 1024 and wy < 1024:
+                        events["warps"].append({
+                            "x": wx,
+                            "y": wy,
+                            "dest_map_id": dest_map,
+                            "dest_map_name": self._resolve_map_name(dest_map),
+                        })
+            except Exception:
+                pass
+
+        if 1 <= bg_n <= 64 and _is_valid_ds_ram_ptr(bg_p):
+            try:
+                raw = self._read_bytes(bg_p, bg_n * 20)
+                for i in range(bg_n):
+                    script, btype, bx, by, _bz, _bdir = struct.unpack_from("<HHIIIH", raw, i * 20)
+                    if bx < 1024 and by < 1024:
+                        events["interactables"].append({
+                            "x": bx,
+                            "y": by,
+                            "type": btype,
+                            "script": script,
+                        })
+            except Exception:
+                pass
+
+        if 1 <= obj_n <= 64 and _is_valid_ds_ram_ptr(obj_p):
+            try:
+                raw = self._read_bytes(obj_p, obj_n * 32)
+                for i in range(obj_n):
+                    off = i * 32
+                    local_id = struct.unpack_from("<H", raw, off)[0]
+                    script = struct.unpack_from("<H", raw, off + 0x0A)[0]
+                    ox, oy = struct.unpack_from("<HH", raw, off + 0x18)
+                    if ox < 1024 and oy < 1024:
+                        events["npcs"].append({
+                            "id": local_id,
+                            "x": ox,
+                            "y": oy,
+                            "script": script,
+                        })
+            except Exception:
+                pass
+
+        return events
+
     def read_state(self) -> PearlGameState:
         """Read current Pokémon Pearl state from DS RAM. Never raises on uninitialized RAM."""
         p = self.profile
@@ -397,9 +517,16 @@ class PokemonPearlRAMReader:
                         mon["slot"] = idx + 1
                         party.append(mon)
 
-            in_battle = self._read_u8(base + p.in_battle_offset) != 0
-            dialogue_active = self._read_u8(base + p.dialogue_active_offset) != 0
-            menu_active = self._read_u8(base + p.menu_active_offset) != 0
+            in_battle_raw = self._read_u8(base + p.in_battle_offset)
+            in_battle = in_battle_raw in (1, 2, 3, 4)
+            dialogue_active = (
+                p.dialogue_active_offset is not None
+                and self._read_u8(base + p.dialogue_active_offset) == 1
+            )
+            menu_active = (
+                p.menu_active_offset is not None
+                and self._read_u8(base + p.menu_active_offset) == 1
+            )
 
             battle_info: dict[str, Any] = {"active": in_battle}
             if in_battle:
@@ -424,6 +551,8 @@ class PokemonPearlRAMReader:
             else:
                 ui_state = "overworld"
 
+            map_events = self._read_map_events(base + p.map_events_offset)
+
             return PearlGameState(
                 game_loaded=True,
                 ui_state=ui_state,
@@ -440,6 +569,7 @@ class PokemonPearlRAMReader:
                 },
                 party=party,
                 battle=battle_info,
+                map_events=map_events,
                 story_flags_count=story_flags_count,
             )
         except Exception:

@@ -70,6 +70,7 @@ class ProgressWatchdog:
 
             score += (
                 badges_count * 500.0
+                + len(party) * 100.0
                 + story_flags * 25.0
                 + total_xp * 0.05
                 + total_levels * 10.0
