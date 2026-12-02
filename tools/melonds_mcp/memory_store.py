@@ -264,14 +264,22 @@ class MemoryStore:
                 """
                 SELECT id, topic, fact, map_id, source, updated_at
                 FROM knowledge
-                ORDER BY CASE WHEN map_id = ? THEN 0 ELSE 1 END, id DESC
+                ORDER BY
+                    CASE WHEN topic IN ('warp', 'story', 'battle') THEN 0 ELSE 1 END,
+                    CASE WHEN map_id = ? THEN 0 ELSE 1 END,
+                    id DESC
                 LIMIT ?
                 """,
                 (map_id, limit),
             ).fetchall()
         else:
             rows = self.conn.execute(
-                "SELECT id, topic, fact, map_id, source, updated_at FROM knowledge ORDER BY id DESC LIMIT ?",
+                """
+                SELECT id, topic, fact, map_id, source, updated_at
+                FROM knowledge
+                ORDER BY CASE WHEN topic IN ('warp', 'story', 'battle') THEN 0 ELSE 1 END, id DESC
+                LIMIT ?
+                """,
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]

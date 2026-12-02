@@ -49,24 +49,38 @@ class ProgressWatchdog:
         self.last_score: float = 0.0
         self.turns_since_progress: int = 0
         self.repeat_tile_streak: int = 0
+        self.stuck_action_streak: int = 0
+        self.same_pos_streak: int = 0
         self.ring_idx: int = 0
         self.last_savestate_time: float = 0.0
 
         self._prev_in_battle: bool = False
         self._prev_map_id: int | None = None
+        self._prev_pos: tuple[int | None, int | None, int | None] | None = None
         self._prev_hp_ratio: float = 1.0
+        self._prev_opp_hp: int | None = None
+        self._prev_state_sig: tuple[Any, ...] | None = None
+        self._battle_damage_reward: float = 0.0
+        self._battles_cleared: int = 0
         self._blackout_reported: bool = False
 
     def current_loop_penalty(self) -> float:
-        if self.repeat_tile_streak < 3:
+        effective_streak = max(self.repeat_tile_streak, self.stuck_action_streak, self.same_pos_streak)
+        if effective_streak < 3:
             return 0.0
-        return round(min(25.0, (self.repeat_tile_streak - 2) * 0.5), 2)
+        return round(min(40.0, (effective_streak - 2) * 0.5), 2)
 
     def compute_progress_score(self, state: Any) -> float:
         """Compute automatic progress score from RAM + exploration reward - loop penalty."""
         stats = self.memory.get_visited_stats()
         dlg_count = self.memory.get_dialogue_count() if hasattr(self.memory, "get_dialogue_count") else 0
-        score = stats["unique_tiles"] * 2.0 + stats["unique_maps"] * 150.0 + dlg_count * 25.0
+        score = (
+            stats["unique_tiles"] * 2.0
+            + stats["unique_maps"] * 150.0
+            + dlg_count * 25.0
+            + self._battle_damage_reward
+            + self._battles_cleared * 20.0
+        )
 
         if getattr(state, "game_loaded", False):
             ov = state.overworld or {}
@@ -80,7 +94,7 @@ class ProgressWatchdog:
                 badges_count * 500.0
                 + len(party) * 200.0
                 + story_flags * 50.0
-                + total_xp * 0.05
+                + total_xp * 0.5
                 + total_levels * 10.0
             )
         score = max(0.0, score - self.current_loop_penalty())
@@ -141,15 +155,59 @@ class ProgressWatchdog:
     def on_turn(self, turn: int, state: Any, now: float | None = None) -> WatchdogTick:
         """Update spatial tracking, score, savestate ring buffer, anti-stuck, and reflection triggers."""
         ts = time.monotonic() if now is None else now
+        game_loaded = bool(getattr(state, "game_loaded", False))
+        ui_state = str(getattr(state, "ui_state", ""))
+        ov = getattr(state, "overworld", {}) or {}
+        battle = getattr(state, "battle", {}) or {}
+        in_battle = bool(battle.get("active", False))
+        opp = battle.get("opponent") or {}
+        opp_hp = int(opp["hp"]) if "hp" in opp else None
+        opp_max_hp = int(opp["max_hp"]) if "max_hp" in opp else 0
+        party = getattr(state, "party", []) or []
+        party_hp = sum(int(p.get("hp", 0)) for p in party)
+        dlg = (getattr(state, "dialogue", None) or "")[:40]
 
-        if getattr(state, "game_loaded", False) and state.ui_state == "overworld":
-            ov = state.overworld
+        if game_loaded and ui_state == "overworld":
             if "map_id" in ov and "x" in ov and "y" in ov:
                 is_new = self.memory.record_visited_tile(int(ov["map_id"]), int(ov["x"]), int(ov["y"]), turn)
                 if is_new:
                     self.repeat_tile_streak = 0
                 else:
                     self.repeat_tile_streak += 1
+
+        # Reward dealing battle damage and cleanly finishing battles (without blackout)
+        if game_loaded and in_battle and opp_hp is not None and opp_max_hp > 0:
+            if self._prev_in_battle and self._prev_opp_hp is not None and opp_hp < self._prev_opp_hp:
+                dmg_ratio = (self._prev_opp_hp - opp_hp) / float(opp_max_hp)
+                self._battle_damage_reward += round(max(1.0, dmg_ratio * 25.0), 2)
+        elif game_loaded and self._prev_in_battle and not in_battle and party_hp > 0:
+            self._battles_cleared += 1
+
+        sig = (
+            ui_state,
+            ov.get("map_id"),
+            ov.get("x"),
+            ov.get("y"),
+            opp_hp,
+            party_hp,
+            dlg,
+        )
+        if sig == self._prev_state_sig:
+            self.stuck_action_streak += 1
+        else:
+            self.stuck_action_streak = 0
+        self._prev_state_sig = sig
+        self._prev_opp_hp = opp_hp if in_battle else None
+
+        pos = (ov.get("map_id"), ov.get("x"), ov.get("y"))
+        if game_loaded and not in_battle and pos[0] is not None:
+            if pos == self._prev_pos:
+                self.same_pos_streak += 1
+            else:
+                self.same_pos_streak = 0
+            self._prev_pos = pos
+        else:
+            self.same_pos_streak = 0
 
         loop_penalty = self.current_loop_penalty()
         score = self.compute_progress_score(state)
@@ -162,9 +220,21 @@ class ProgressWatchdog:
         else:
             self.turns_since_progress += 1
 
-        savestate_path = self._maybe_save_ring_state(ts)
+        # Only snapshot ring savestates in clean overworld (or first snapshot) so battle/blackout loops don't overwrite them.
+        savestate_path = self._maybe_save_ring_state(ts) if (ui_state == "overworld" or self.last_savestate_time == 0.0) else None
         stuck_alert: str | None = None
-        if self.turns_since_progress >= self.stuck_threshold_turns:
+        if ui_state == "battle" and self.stuck_action_streak >= 10:
+            stuck_alert = (
+                f"[SYSTEM: Battle state has not changed for {self.stuck_action_streak} turns. "
+                "If on a sub-screen (Party/Bag/Summary), press B or tap the back arrow (236, 172); "
+                "otherwise tap FIGHT (128, 96) + a move slot, or RUN (210, 160).]"
+            )
+        elif not in_battle and self.same_pos_streak >= 12:
+            stuck_alert = (
+                f"[SYSTEM: You have been at Map {ov.get('map_id')} ({ov.get('x')},{ov.get('y')}) for {self.same_pos_streak} turns without moving! "
+                "STOP pressing A on any signpost/object in front of you and use move_steps or navigate_to to walk away.]"
+            )
+        elif self.turns_since_progress >= self.stuck_threshold_turns:
             stuck_alert = (
                 f"[SYSTEM: You have been stuck in the same area for {self.stuck_threshold_turns} turns. "
                 "Summarize why and choose a completely different direction or goal]"

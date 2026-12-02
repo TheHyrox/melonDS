@@ -230,8 +230,9 @@ class PearlMemoryProfile:
     task_lock_offset: int = 0x2949C
     dialogue_active_offset: int | None = None
     menu_active_offset: int | None = None
-    in_battle_offset: int = 0x28588
-    enemy_pkm_offset: int = 0x285B0
+    in_battle_offset: int = 0x29C68
+    enemy_pkm_ptr_offset: int = 0x29500
+    enemy_pkm_struct_offset: int = 0x08
 
     @classmethod
     def from_json(cls, path: str | Path) -> PearlMemoryProfile:
@@ -298,6 +299,19 @@ class PearlGameState:
                 )
             else:
                 lines.append("Battle: active (opponent data pending)")
+            opts = self.battle.get("options") or {}
+            if opts:
+                lines.append(
+                    "Battle Menu (touchscreen): "
+                    + ", ".join(f"{k}=({v['x']},{v['y']})" for k, v in opts.items())
+                )
+            bmoves = self.battle.get("moves") or []
+            if bmoves:
+                m_strs = [
+                    f"[{m['slot']}] {m['name']} ({m['type']}, PP={m['pp']}, {m.get('effectiveness', '1x')}) tap=({m['touch_x']},{m['touch_y']})"
+                    for m in bmoves
+                ]
+                lines.append("Battle Moves (after FIGHT): " + " | ".join(m_strs))
 
         warps = self.map_events.get("warps") or []
         npcs = self.map_events.get("npcs") or []
@@ -314,7 +328,10 @@ class PearlGameState:
         if self.dialogue_text:
             lines.append(f'Dialogue: "{self.dialogue_text}"')
         if not self.can_move:
-            lines.append("CONTROL LOCKED (dialogue/cutscene/menu active): You CANNOT walk right now! Use press_sequence(['A']) or ['B'] to advance.")
+            if self.battle.get("active"):
+                lines.append("IN BATTLE: Use tap_screen(128,96) for FIGHT, then tap_screen(x,y) on a move above (or press A to advance battle text).")
+            else:
+                lines.append("CONTROL LOCKED (dialogue/cutscene/menu active): You CANNOT walk right now! Use press_sequence(['A']) or ['B'] to advance.")
         return "\n".join(lines)
 
 
@@ -447,6 +464,21 @@ def decode_gen4_text(raw: bytes) -> str:
         elif code == 0x0000:
             continue
     return " ".join("".join(chars).split())
+
+
+_BATTLE_MENU_COORDS: dict[str, dict[str, int]] = {
+    "FIGHT": {"x": 128, "y": 96},
+    "BAG": {"x": 45, "y": 160},
+    "POKEMON": {"x": 128, "y": 165},
+    "RUN": {"x": 210, "y": 160},
+}
+
+_MOVE_SLOT_COORDS: tuple[tuple[int, int], ...] = (
+    (68, 66),
+    (188, 66),
+    (68, 128),
+    (188, 128),
+)
 
 
 def _is_valid_ds_ram_ptr(ptr: int) -> bool:
@@ -626,7 +658,7 @@ class PokemonPearlRAMReader:
                         party.append(mon)
 
             in_battle_raw = self._read_u8(base + p.in_battle_offset)
-            in_battle = in_battle_raw in (1, 2, 3, 4)
+            in_battle_candidate = in_battle_raw in (1, 2, 3, 4)
             dialogue_text = self._read_dialogue_text(base + p.dialogue_ptr_offset)
             dialogue_active = bool(dialogue_text) or (
                 p.dialogue_active_offset is not None
@@ -637,19 +669,58 @@ class PokemonPearlRAMReader:
                 and self._read_u8(base + p.menu_active_offset) == 1
             )
 
-            battle_info: dict[str, Any] = {"active": in_battle}
-            if in_battle:
+            opp = None
+            if in_battle_candidate:
                 try:
-                    opp_raw = self._read_bytes(base + p.enemy_pkm_offset, 236)
-                    opp = decrypt_gen4_pkm(
-                        opp_raw,
-                        resolve_species=self._resolve_species,
-                        resolve_move=self._resolve_move,
-                    )
-                    if opp is not None:
-                        battle_info["opponent"] = opp
+                    opp_party_ptr = self._read_u32(base + p.enemy_pkm_ptr_offset)
+                    if _is_valid_ds_ram_ptr(opp_party_ptr):
+                        opp_raw = self._read_bytes(opp_party_ptr + p.enemy_pkm_struct_offset, 236)
+                        opp = decrypt_gen4_pkm(
+                            opp_raw,
+                            resolve_species=self._resolve_species,
+                            resolve_move=self._resolve_move,
+                        )
                 except Exception:
                     pass
+
+            # Note: value 4 has been observed in Twinleaf Town overworld (map 411) when no battle is active.
+            in_battle = in_battle_raw in (1, 2, 3) or (
+                in_battle_raw == 4 and opp is not None and int(opp.get("max_hp", 0)) > 0
+            )
+            battle_info: dict[str, Any] = {"active": in_battle}
+            if in_battle:
+                battle_info["options"] = _BATTLE_MENU_COORDS
+                if opp is not None:
+                    battle_info["opponent"] = opp
+
+                if party:
+                    lead_moves: list[dict[str, Any]] = []
+                    opp_mon = self.library.get_pokemon(opp["species_id"]) if (opp and self.library) else None
+                    for idx, mv in enumerate(party[0].get("moves", [])[:4]):
+                        tx, ty = _MOVE_SLOT_COORDS[idx]
+                        eff_label = "1x"
+                        mult = 1.0
+                        m_info = self.library.get_move(mv["id"]) if self.library else None
+                        power = int(m_info.get("power", 0)) if m_info else 0
+                        category = str(m_info.get("category", "Unknown")) if m_info else "Unknown"
+                        if opp_mon and self.library and self.library.canonical_type(mv.get("type", "")):
+                            eff = self.library.type_effectiveness(mv["type"], opp_mon["types"])
+                            mult = eff["multiplier"]
+                            eff_label = f"{mult}x"
+                        lead_moves.append({
+                            "slot": idx + 1,
+                            "id": mv["id"],
+                            "name": mv["name"],
+                            "type": mv["type"],
+                            "category": category,
+                            "power": power,
+                            "pp": mv["pp"],
+                            "multiplier": mult,
+                            "effectiveness": eff_label,
+                            "touch_x": tx,
+                            "touch_y": ty,
+                        })
+                    battle_info["moves"] = lead_moves
 
             if in_battle:
                 ui_state = "battle"

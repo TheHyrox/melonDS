@@ -201,7 +201,7 @@ def test_ram_reader_and_pkm_decryption() -> None:
     assert st0b.ui_state == "title_or_intro"
 
     # 3. Populate RAM with valid overworld + party + battle
-    mcp.write_u16(base + profile.map_id_offset, 331)  # Twinleaf Town
+    mcp.write_u16(base + profile.map_id_offset, 411)  # Twinleaf Town
     mcp.write_s16(base + profile.x_offset, 12)
     mcp.write_s16(base + profile.y_offset, 18)
     mcp.write_s16(base + profile.z_offset, 0)
@@ -253,12 +253,17 @@ def test_ram_reader_and_pkm_decryption() -> None:
 
     # Battle state
     opp_pkm = encrypt_gen4_pkm(pid=0xAABBCCDD, species_id=399, level=3, hp=15, max_hp=15, moves=[(33, 35)])
+    opp_ptr = base + 0x29500
     mcp.write_u8(base + profile.in_battle_offset, 1)
-    mcp.write_ram(base + profile.enemy_pkm_offset, opp_pkm)
+    mcp.write_u32(base + profile.enemy_pkm_ptr_offset, opp_ptr)
+    mcp.write_ram(opp_ptr + profile.enemy_pkm_struct_offset, opp_pkm)
     st2 = reader.read_state()
     assert st2.ui_state == "battle"
     assert st2.battle["active"] is True
     assert st2.battle["opponent"]["species"] == "Bidoof"
+    assert "FIGHT" in st2.battle["options"] and "RUN" in st2.battle["options"]
+    assert len(st2.battle["moves"]) == 3 and st2.battle["moves"][2]["name"] == "Bubble"
+    assert "Battle Menu" in st2.to_summary() and "Battle Moves" in st2.to_summary()
     print("[PASS] Pokémon Pearl RAM-to-JSON & Gen 4 decryption tests")
 
 
@@ -352,8 +357,12 @@ def test_action_macros() -> None:
                 raise AssertionError(f"Expected {forbidden} to be rejected")
             except ValueError:
                 pass
-        ts = macros.tap_screen(300, -10)
-        assert ts["tapped"] == {"x": 255, "y": 0}
+        ts = macros.tap_screen(300, -10, hold_frames=1)
+        assert ts["tapped"] == {"x": 255, "y": 0} and ts["hold_frames"] == 4
+        from ollama_agent import parse_prompt_tool_calls
+        assert parse_prompt_tool_calls('```tool_call\n{"name":"tap_screen","arguments":{"x":128,"y":96}}\n```') == [
+            {"name": "tap_screen", "arguments": {"x": 128, "y": 96}}
+        ]
 
         # enter_warp: stepping onto (2, 1) from (2, 0) triggers map change 301 -> 331
         def sim_warp(args: dict[str, Any]) -> None:
@@ -482,9 +491,11 @@ def test_multi_worker_fast_explorer_and_visualizer() -> None:
             wd = ProgressWatchdog(mcp, m2, savestate_dir=Path(td) / "states")
             explorer = FastExplorerWorker(mcp, reader, macros, lib, m2, wd, rng_seed=42)
             info = explorer.step(1)
+            explorer.step(2)
             assert info["worker_id"] == "fast-1"
             assert len(m1.search_knowledge("Player's House 1F")) == 1
             assert lib.get_map_name(411) == "Twinleaf Town"
+            assert lib.get_map_name(342) == "Route 201"
 
             # NPC interaction + cooldown
             obj_ptr = base + 0x24100

@@ -83,53 +83,117 @@ class FastExplorerWorker:
         self._recorded_matchups: set[tuple[str, str]] = set()
         self._failed_warps_until: dict[tuple[int, int, int], int] = {}
         self._npc_cooldown_until: dict[tuple[int, int], int] = {}
+        self._prev_stable_map_id: int | None = None
+        self._battle_turns: int = 0
+        self._battle_stagnant_turns: int = 0
+        self._battle_last_opp_hp: int | None = None
 
     def _record_map_discoveries(self, state: PearlGameState) -> None:
         if not state.game_loaded:
+            self._prev_stable_map_id = None
             return
         map_id = int(state.overworld["map_id"])
+        if map_id != self._prev_stable_map_id:
+            # Wait 1 turn after a map transition so map_events finishes loading in RAM.
+            self._prev_stable_map_id = map_id
+            return
         map_name = state.overworld.get("map_name", f"Map#{map_id}")
         for w in state.map_events.get("warps") or []:
-            key = (map_id, int(w["x"]), int(w["y"]), int(w["dest_map_id"]))
+            dest_id = int(w["dest_map_id"])
+            if dest_id == map_id:
+                continue
+            key = (map_id, int(w["x"]), int(w["y"]), dest_id)
             if key not in self._recorded_warps:
                 self._recorded_warps.add(key)
                 self.memory.add_knowledge(
                     topic="warp",
-                    fact=f"In {map_name} (Map {map_id}), warp at ({w['x']},{w['y']}) leads to {w['dest_map_name']} (Map {w['dest_map_id']}).",
+                    fact=f"In {map_name} (Map {map_id}), warp at ({w['x']},{w['y']}) leads to {w['dest_map_name']} (Map {dest_id}).",
                     map_id=map_id,
                     source=f"worker:{self.memory.worker_id}",
                 )
 
     def _step_battle(self, state: PearlGameState) -> str:
+        self._battle_turns += 1
         opp = (state.battle or {}).get("opponent")
-        if opp and state.party:
-            lead = state.party[0]
-            opp_mon = self.library.get_pokemon(opp["species_id"])
-            if opp_mon:
-                best_move = None
-                best_mult = -1.0
-                for mv in lead.get("moves", []):
-                    if mv.get("pp", 0) <= 0:
+        opp_hp = int(opp["hp"]) if (opp and "hp" in opp) else None
+        if opp_hp is not None and opp_hp == self._battle_last_opp_hp:
+            self._battle_stagnant_turns += 1
+        elif opp_hp is None:
+            self._battle_stagnant_turns += 1
+        else:
+            self._battle_stagnant_turns = 0
+        self._battle_last_opp_hp = opp_hp
+
+        if self._battle_turns > 45 and self._battle_stagnant_turns >= 30:
+            sdir = getattr(self.watchdog, "savestate_dir", None)
+            if sdir and Path(sdir).is_dir():
+                rings = sorted(Path(sdir).glob("ring_*.ml1"), key=lambda p: p.stat().st_mtime, reverse=True)
+                for ring_path in rings:
+                    try:
+                        res = self.mcp.call_tool("load_state", {"path": str(ring_path)})
+                        if not res.get("isError"):
+                            self._battle_turns = 0
+                            self._battle_stagnant_turns = 0
+                            self._battle_last_opp_hp = None
+                            return f"battle_rollback:{ring_path.name}"
+                    except Exception:
                         continue
-                    mtype = mv.get("type", "Unknown")
-                    if self.library.canonical_type(mtype) is None:
-                        continue
-                    eff = self.library.type_effectiveness(mtype, opp_mon["types"])
-                    if eff["multiplier"] > best_mult:
-                        best_mult = eff["multiplier"]
-                        best_move = (mv, eff)
-                if best_move is not None:
-                    mv, eff = best_move
-                    key = (mv["type"], opp_mon["name"])
-                    if key not in self._recorded_matchups and eff["multiplier"] != 1.0:
-                        self._recorded_matchups.add(key)
-                        self.memory.add_knowledge(
-                            topic="battle",
-                            fact=f"{mv['type']} moves deal {eff['multiplier']}x to {opp_mon['name']} ({'/'.join(opp_mon['types'])}).",
-                            source=f"worker:{self.memory.worker_id}",
-                        )
-        res = self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=4)
-        return f"battle_press:{res['pressed']}"
+
+        bmoves = (state.battle or {}).get("moves") or []
+        best_mv = None
+        best_score = 0.0
+        for mv in bmoves:
+            if mv.get("pp", 0) <= 0:
+                continue
+            if mv.get("category") == "Status":
+                continue
+            power = int(mv.get("power", 0))
+            eff_power = power if power > 0 else 30
+            score = eff_power * float(mv.get("multiplier", 1.0))
+            if score > best_score:
+                best_score = score
+                best_mv = mv
+
+        if self._battle_turns > 10 or best_mv is None:
+            # Back out of any sub-screen (e.g. Party/Bag/Switch) before attempting RUN or FIGHT.
+            if (self._battle_turns % 4) == 1:
+                self.macros.tap_screen(236, 172, hold_frames=6)
+                self.macros._sleep_frames(15)
+                self.macros.press_sequence(["B", "B"], hold_frames=4, delay_frames=6)
+                self.macros._sleep_frames(15)
+
+            # If RUN has failed repeatedly (e.g., trainer battle or un-escapable state) and we have an attack move, fight instead.
+            if self._battle_turns > 15 and best_mv is not None and (self._battle_turns % 3) == 0:
+                self.macros.tap_screen(128, 96, hold_frames=6)
+                self.macros._sleep_frames(25)
+                self.macros.tap_screen(int(best_mv["touch_x"]), int(best_mv["touch_y"]), hold_frames=6)
+                self.macros._sleep_frames(15)
+                self.macros.press_sequence(["A"], hold_frames=4, delay_frames=4)
+                return f"battle_recover_move:{best_mv['name']}(t={self._battle_turns})"
+
+            # Escape prolonged or zero-PP wild battles via RUN (210, 160)
+            self.macros.tap_screen(210, 160, hold_frames=6)
+            self.macros._sleep_frames(20)
+            self.macros.press_sequence(["A"], hold_frames=4, delay_frames=4)
+            return f"battle_run(t={self._battle_turns})"
+
+        if opp and float(best_mv.get("multiplier", 1.0)) != 1.0:
+            key = (best_mv["type"], opp["species"])
+            if key not in self._recorded_matchups:
+                self._recorded_matchups.add(key)
+                self.memory.add_knowledge(
+                    topic="battle",
+                    fact=f"{best_mv['type']} moves deal {best_mv['multiplier']}x to {opp['species']}.",
+                    source=f"worker:{self.memory.worker_id}",
+                )
+
+        # Tap FIGHT (128, 96), wait 25 frames for move menu animation, tap best move slot, advance text
+        self.macros.tap_screen(128, 96, hold_frames=6)
+        self.macros._sleep_frames(25)
+        self.macros.tap_screen(int(best_mv["touch_x"]), int(best_mv["touch_y"]), hold_frames=6)
+        self.macros._sleep_frames(15)
+        self.macros.press_sequence(["A"], hold_frames=4, delay_frames=4)
+        return f"battle_move:{best_mv['name']}({best_mv.get('effectiveness', '1x')})"
 
     def _try_talk_to_npc(
         self,
@@ -189,14 +253,16 @@ class FastExplorerWorker:
         self._record_map_discoveries(state)
         log_dialogue_if_present(state, self.memory, turn)
 
-        if not state.game_loaded or not state.can_move or state.ui_state in ("title_or_intro", "dialogue", "menu", "cutscene_or_locked"):
+        if state.ui_state == "battle":
+            outcome = self._step_battle(state)
+            action_name = "battle_step"
+        elif not state.game_loaded or not state.can_move or state.ui_state in ("title_or_intro", "dialogue", "menu", "cutscene_or_locked"):
+            self._battle_turns = 0
             res = self.macros.press_sequence(["A"], hold_frames=4, delay_frames=4)
             outcome = f"press_A:{res}"
             action_name = "press_sequence"
-        elif state.ui_state == "battle":
-            outcome = self._step_battle(state)
-            action_name = "battle_step"
         else:
+            self._battle_turns = 0
             map_id = int(state.overworld["map_id"])
             px = int(state.overworld["x"])
             py = int(state.overworld["y"])

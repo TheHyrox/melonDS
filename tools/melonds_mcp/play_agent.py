@@ -200,7 +200,7 @@ Before every turn, you receive:
 - **DO NOT** call `wait_seconds` in the overworld; only use it during black-screen fades/cutscenes.
 - Use `move_steps` or `navigate_to(x, y)` in the overworld instead of pressing one tile at a time.
 - Use `press_sequence` to advance dialogue (`["A"]` or `["A", "A"]`) or navigate menus.
-- In battles, use `check_type_matchup` or `search_library` to pick super-effective moves and avoid 0x/0.5x moves.
+- In battles (`UI: battle`), the RAM summary lists all 4 battle menu options (`FIGHT=(128,96)`, `BAG=(45,160)`, `POKEMON=(128,165)`, `RUN=(210,160)`) and all usable moves with their exact type effectiveness and touchscreen coordinates (`tap_screen(x, y)`). Tap `FIGHT (128, 96)`, then tap the best move slot (or press `A` to advance battle text).
 - Save important story/map discoveries with `save_knowledge` and keep your goal current with `update_goal`.
 - Keep your internal reasoning brief (1–3 short sentences) and ALWAYS call a tool immediately."""
 
@@ -247,9 +247,13 @@ def dispatch_agent_tool(
             hold_frames=int(args.get("hold_frames", 6)),
         )
     if name == "tap_screen":
+        tx = args.get("x") if args.get("x") is not None else args.get("touch_x")
+        ty = args.get("y") if args.get("y") is not None else args.get("touch_y")
+        if tx is None or ty is None:
+            raise ValueError("tap_screen requires 'x' and 'y' integer coordinates (0..255, 0..191)")
         return macros.tap_screen(
-            x=int(args["x"]),
-            y=int(args["y"]),
+            x=int(tx),
+            y=int(ty),
             hold_frames=int(args.get("hold_frames", 6)),
         )
     if name == "wait_seconds":
@@ -310,12 +314,19 @@ def build_turn_prompt(
         state.to_json(),
     ]
     if state.game_loaded and state.ui_state == "overworld" and cur_map is not None:
+        visited = memory.get_visited_tiles(int(cur_map))
+        blocked = memory.get_blocked_tiles(int(cur_map))
         ascii_map = render_local_ascii_map(
             state,
-            visited_tiles=memory.get_visited_tiles(int(cur_map)),
-            blocked_tiles=memory.get_blocked_tiles(int(cur_map)),
+            visited_tiles=visited,
+            blocked_tiles=blocked,
         )
         lines.extend(["", "## Local Map", ascii_map])
+        from fast_explorer import _find_nearest_frontier
+        px, py = int(state.overworld.get("x", 0)), int(state.overworld.get("y", 0))
+        frontier = _find_nearest_frontier((px, py), visited, blocked)
+        if frontier is not None:
+            lines.append(f"Suggested Unexplored Tile: navigate_to(x={frontier[0]}, y={frontier[1]})")
 
     lines.extend([
         "",
@@ -347,8 +358,20 @@ def build_turn_prompt(
         for d in recent_dialogs:
             lines.append(f"- [{d['map_name']} | {d['speaker']}]: \"{d['text'][:140]}\"")
 
+    recent_press_a = (
+        len(pad["last_actions"]) >= 4
+        and all(
+            a.get("action") == "press_sequence" and '"pressed":["A"]' in str(a.get("outcome", ""))
+            for a in pad["last_actions"][-4:]
+        )
+    )
     if tick.stuck_alert:
         lines.extend(["", tick.stuck_alert])
+    elif recent_press_a and state.game_loaded and state.ui_state == "overworld" and not state.dialogue:
+        lines.extend([
+            "",
+            "[HINT: You pressed A repeatedly in the overworld without triggering dialogue (you may be toggling a signpost). Do NOT press A again here — call move_steps or navigate_to toward an unexplored '?' tile or map exit!]",
+        ])
     elif tick.turns_since_progress >= 6 and state.game_loaded and (state.map_events.get("warps") or []):
         lines.extend([
             "",
@@ -445,11 +468,23 @@ def run_reflection(
             new_sub = None
 
         cur_map = state.overworld.get("map_id") if state.game_loaded else None
+        scores = [float(t.get("progress_score", 0.0)) for t in trajectory]
+        stagnant_periodic = (
+            trigger == "periodic_50"
+            and len(scores) >= 2
+            and max(scores) <= min(scores)
+        )
         memory.add_reflection(turn=turn, trigger=trigger, summary=summary, lessons=lessons)
-        for lesson in lessons:
-            memory.add_knowledge(topic="reflection", fact=lesson, map_id=cur_map, source="reflection")
-        if new_goal or new_sub:
-            memory.update_goal(current_goal=new_goal, sub_goal=new_sub)
+        if not stagnant_periodic:
+            for lesson in lessons:
+                memory.add_knowledge(topic="reflection", fact=lesson, map_id=cur_map, source="reflection")
+        # Keep the main story current_goal anchored during stagnant periodic reflections;
+        # only allow sub_goal updates so micro-debugging loops don't hijack the primary goal.
+        if new_sub or (new_goal and not stagnant_periodic):
+            memory.update_goal(
+                current_goal=None if stagnant_periodic else new_goal,
+                sub_goal=new_sub,
+            )
         memory.export_markdown()
         return {"turn": turn, "trigger": trigger, "summary": summary, "lessons": lessons}
     finally:

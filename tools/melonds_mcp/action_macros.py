@@ -379,7 +379,7 @@ class ActionMacros:
         """Press a sequence of DS buttons one after another."""
         if not buttons:
             raise ValueError("buttons list cannot be empty")
-        hold = max(1, min(120, int(hold_frames)))
+        hold = max(4, min(120, int(hold_frames)))
         delay = max(0, min(120, int(delay_frames)))
         seq = [_canonical_button(b) for b in buttons[:20]]
 
@@ -393,7 +393,7 @@ class ActionMacros:
         """Tap the DS bottom touchscreen at (x in 0..255, y in 0..191)."""
         tx = max(0, min(255, int(x)))
         ty = max(0, min(191, int(y)))
-        hold = max(1, min(120, int(hold_frames)))
+        hold = max(4, min(120, int(hold_frames)))
 
         self.mcp.call_tool("inject_input", {"touch_x": tx, "touch_y": ty, "mode": "press", "frames": hold})
         self._sleep_frames(hold + 4)
