@@ -26,7 +26,7 @@ VALID_DIRECTIONS: dict[str, tuple[int, int]] = {
 _DIR_CANONICAL = {k.lower(): k for k in VALID_DIRECTIONS}
 
 VALID_BUTTONS = {
-    "A", "B", "Select", "Start", "Right", "Left", "Up", "Down", "R", "L", "X", "Y",
+    "Up", "Down", "Left", "Right", "A", "B", "X", "Y",
 }
 _BTN_CANONICAL = {b.lower(): b for b in VALID_BUTTONS}
 

@@ -68,13 +68,13 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "press_sequence",
-        "description": "Press a sequence of DS buttons (A, B, X, Y, Start, Select, Up, Down, Left, Right, L, R) for menus, dialogue, or title screens.",
+        "description": "Press a sequence of DS buttons (Up, Down, Left, Right, A, B, X, Y) for menus, dialogue, or title screens.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "buttons": {
                     "type": "array",
-                    "items": {"type": "string", "enum": ["A", "B", "X", "Y", "Start", "Select", "Up", "Down", "Left", "Right", "L", "R"]},
+                    "items": {"type": "string", "enum": ["Up", "Down", "Left", "Right", "A", "B", "X", "Y"]},
                     "description": "Ordered list of DS buttons to press.",
                 },
                 "hold_frames": {"type": "integer", "description": "Frames to hold each button (default 6)."},
@@ -164,7 +164,7 @@ BASE_SYSTEM_PROMPT = """You are an autonomous AI playing "Pokémon Pearl Version
 
 ## Basic DS Controls You Know
 - D-pad: `Up`, `Down`, `Left`, `Right` (move character or navigate menus)
-- Face buttons: `A` (confirm / talk / interact), `B` (cancel / run), `X` (open pause menu), `Y` (registered key item), `Start`, `Select`
+- Face buttons: `A` (confirm / talk / interact), `B` (cancel / run), `X` (open pause menu), `Y` (registered key item)
 - Bottom Touchscreen: `tap_screen(x, y)` with `x` in `0..255` and `y` in `0..191` (the screenshot shows Top Screen on top y=0..191 and Bottom Touchscreen on bottom y=192..383; subtract 192 from bottom-half y to get `touch_y`).
 
 ## Hybrid Perception & Tools

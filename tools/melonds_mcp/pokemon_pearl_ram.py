@@ -259,7 +259,7 @@ class PearlGameState:
 
     def to_summary(self) -> str:
         if not self.game_loaded:
-            return f"UI: {self.ui_state} (save/overworld not loaded yet; use A/Start or touchscreen to advance)."
+            return f"UI: {self.ui_state} (save/overworld not loaded yet; use A or touchscreen to advance)."
 
         ov = self.overworld
         loc = ov.get("map_name", f"Map#{ov.get('map_id', '?')}")

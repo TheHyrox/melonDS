@@ -315,6 +315,12 @@ def test_action_macros() -> None:
 
         ps = macros.press_sequence(["A", "B"])
         assert ps["pressed"] == ["A", "B"]
+        for forbidden in ("Start", "Select", "L", "R"):
+            try:
+                macros.press_sequence([forbidden])
+                raise AssertionError(f"Expected {forbidden} to be rejected")
+            except ValueError:
+                pass
         ts = macros.tap_screen(300, -10)
         assert ts["tapped"] == {"x": 255, "y": 0}
         mem.close()
@@ -324,6 +330,10 @@ def test_action_macros() -> None:
 def test_watchdog_and_agent_loop() -> None:
     for tool in AGENT_TOOLS:
         _check_no_forbidden_schema_keys(tool["inputSchema"], tool["name"])
+    press_tool = next(t for t in AGENT_TOOLS if t["name"] == "press_sequence")
+    assert press_tool["inputSchema"]["properties"]["buttons"]["items"]["enum"] == [
+        "Up", "Down", "Left", "Right", "A", "B", "X", "Y"
+    ]
 
     with tempfile.TemporaryDirectory() as td:
         mem = MemoryStore(Path(td) / "mem.sqlite")
