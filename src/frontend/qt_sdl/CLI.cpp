@@ -62,6 +62,7 @@ CommandLineOptions* ManageArgs(QApplication& melon)
     parser.addOption(QCommandLineOption("ra-user", "RetroAchievements username", "name"));
     parser.addOption(QCommandLineOption("ra-token", "RetroAchievements login token (not the password)", "token"));
     parser.addOption(QCommandLineOption("ra-hardcore", "RetroAchievements hardcore mode: disables savestates and cheats (true/false)", "bool", "true"));
+    parser.addOption(QCommandLineOption("mcp-port", "TCP port for MCP control server on 127.0.0.1 (0 to disable, default 7878)", "port"));
 
 #ifdef ARCHIVE_SUPPORT_ENABLED
     parser.addOption(QCommandLineOption({"a", "archive-file"}, "Specify file to load inside an archive given (NDS)", "rom"));
@@ -248,6 +249,16 @@ CommandLineOptions* ManageArgs(QApplication& melon)
     {
         if (auto b = parseBool(parser.value("ra-hardcore")))
             options->raHardcore = *b;
+    }
+
+    if (parser.isSet("mcp-port"))
+    {
+        bool ok = false;
+        int port = parser.value("mcp-port").toInt(&ok);
+        if (ok && port >= 0 && port <= 65535)
+            options->mcpPort = port;
+        else
+            Log(LogLevel::Warn, "Invalid --mcp-port value; ignoring\n");
     }
 
     return options;

@@ -63,6 +63,9 @@ set(SOURCES_QT_SDL
 
     RetroAchievements.h
     RetroAchievements.cpp
+
+    McpControlServer.h
+    McpControlServer.cpp
 )
 
 option(USE_QT6 "Use Qt 6 instead of Qt 5" ON)

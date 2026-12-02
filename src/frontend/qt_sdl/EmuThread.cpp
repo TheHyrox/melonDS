@@ -254,10 +254,22 @@ void EmuThread::run()
             // process input and hotkeys
             emuInstance->nds->SetKeyMask(emuInstance->inputMask);
 
-            if (emuInstance->isTouching)
-                emuInstance->nds->TouchScreen(emuInstance->touchX, emuInstance->touchY);
-            else
-                emuInstance->nds->ReleaseScreen();
+            {
+                bool mcpTouch = false;
+                int mcpX = 0, mcpY = 0;
+                {
+                    QMutexLocker locker(&emuInstance->mcpInputLock);
+                    mcpTouch = emuInstance->mcpTouchActive;
+                    mcpX = emuInstance->mcpTouchX;
+                    mcpY = emuInstance->mcpTouchY;
+                }
+                if (mcpTouch)
+                    emuInstance->nds->TouchScreen(mcpX, mcpY);
+                else if (emuInstance->isTouching)
+                    emuInstance->nds->TouchScreen(emuInstance->touchX, emuInstance->touchY);
+                else
+                    emuInstance->nds->ReleaseScreen();
+            }
 
             if (emuInstance->hotkeyPressed(HK_Lid))
             {
@@ -309,6 +321,7 @@ void EmuThread::run()
             else
             {
                 nlines = emuInstance->nds->RunFrame();
+                emuInstance->tickMcpInput();
                 if (emuInstance->achievements)
                     emuInstance->achievements->doFrame();
             }
@@ -657,6 +670,14 @@ void EmuThread::handleMessages()
         case msg_EnableCheats:
             emuInstance->enableCheats(msg.param.value<bool>());
             break;
+
+        case msg_RunCallback:
+            if (pendingCallback)
+            {
+                pendingCallback();
+                pendingCallback = nullptr;
+            }
+            break;
         }
 
         msgSemaphore.release();
@@ -669,6 +690,21 @@ void EmuThread::handleMessages()
         glBorrowCond.wait(&glBorrowMutex);
         glBorrowMutex.unlock();
     }
+}
+
+void EmuThread::runOnEmuThread(std::function<void()> fn)
+{
+    if (QThread::currentThread() == this)
+    {
+        fn();
+        return;
+    }
+
+    callbackMutex.lock();
+    pendingCallback = std::move(fn);
+    sendMessage(msg_RunCallback);
+    waitMessage();
+    callbackMutex.unlock();
 }
 
 void EmuThread::changeWindowTitle(char* title)

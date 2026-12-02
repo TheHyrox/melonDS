@@ -62,6 +62,7 @@
 
 #include "CLI.h"
 #include "RetroAchievements.h"
+#include "McpControlServer.h"
 
 #include "Net_PCap.h"
 #include "Net_Slirp.h"
@@ -432,6 +433,27 @@ int main(int argc, char** argv)
 
     createEmuInstance();
 
+    McpControlServer* mcpServer = nullptr;
+    {
+        int mcpPort = 7878;
+        if (options->mcpPort.has_value())
+        {
+            mcpPort = *options->mcpPort;
+        }
+        else if (qEnvironmentVariableIsSet("MELONDS_MCP_PORT"))
+        {
+            bool ok = false;
+            int envPort = qEnvironmentVariableIntValue("MELONDS_MCP_PORT", &ok);
+            if (ok && envPort >= 0 && envPort <= 65535)
+                mcpPort = envPort;
+        }
+
+        if (mcpPort > 0)
+        {
+            mcpServer = new McpControlServer(mcpPort);
+        }
+    }
+
     {
         MainWindow* win = emuInstances[0]->getMainWindow();
         bool memberSyntaxUsed = false;
@@ -464,6 +486,9 @@ int main(int argc, char** argv)
     }
 
     int ret = melon.exec();
+
+    delete mcpServer;
+    mcpServer = nullptr;
 
     delete options;
 

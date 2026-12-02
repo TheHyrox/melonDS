@@ -54,6 +54,9 @@ struct CommandLineOptions
     std::optional<QString> raUser;
     std::optional<QString> raToken;
     bool raHardcore = true;
+
+    // MCP control server
+    std::optional<int> mcpPort;
 };
 
 extern CommandLineOptions* ManageArgs(QApplication& melon);

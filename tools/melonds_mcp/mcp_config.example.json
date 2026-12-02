@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "melonds": {
+      "command": "python3",
+      "args": ["/Users/hyrox/Documents/Code/melonDS/tools/melonds_mcp/server.py"],
+      "env": {
+        "MELONDS_MCP_HOST": "127.0.0.1",
+        "MELONDS_MCP_PORT": "7878"
+      }
+    }
+  }
+}

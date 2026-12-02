@@ -163,6 +163,13 @@ public:
     void touchScreen(int x, int y);
     void releaseScreen();
 
+    void setMcpButtons(melonDS::u32 pressMask, int holdFrames);
+    void releaseMcpButtons(melonDS::u32 releaseMask);
+    void setMcpTouch(bool active, int x, int y, int holdFrames);
+    void clearMcpInput();
+    void tickMcpInput();
+    void getMcpInputState(melonDS::u32& pressedButtons, bool& touchActive, int& touchX, int& touchY);
+
     // mic start/stop control from core
     void micStart();
     void micStop();
@@ -382,8 +389,17 @@ private:
     bool isTouching;
     melonDS::u16 touchX, touchY;
 
+    QMutex mcpInputLock;
+    melonDS::u32 mcpInputMask = 0xFFF;
+    int mcpInputHoldFrames = 0;
+    bool mcpTouchActive = false;
+    int mcpTouchX = 0;
+    int mcpTouchY = 0;
+    int mcpTouchHoldFrames = 0;
+
     friend class EmuThread;
     friend class MainWindow;
+    friend class McpControlServer;
 };
 
 #endif //EMUINSTANCE_H

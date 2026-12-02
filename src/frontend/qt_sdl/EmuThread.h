@@ -27,6 +27,7 @@
 #include <QVariant>
 
 #include <atomic>
+#include <functional>
 #include <variant>
 #include <optional>
 #include <list>
@@ -84,6 +85,8 @@ public:
         msg_ImportSavefile,
 
         msg_EnableCheats,
+
+        msg_RunCallback,
     };
 
     struct Message
@@ -126,6 +129,8 @@ public:
     int importSavefile(const QString& filename);
 
     void enableCheats(bool enable);
+
+    void runOnEmuThread(std::function<void()> fn);
 
     bool emuIsRunning();
     bool emuIsActive();
@@ -200,6 +205,9 @@ private:
     bool useOpenGL;
     int videoRenderer;
     bool videoSettingsDirty;
+
+    QMutex callbackMutex;
+    std::function<void()> pendingCallback;
 };
 
 #endif // EMUTHREAD_H

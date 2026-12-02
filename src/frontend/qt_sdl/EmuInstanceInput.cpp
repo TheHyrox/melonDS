@@ -95,6 +95,13 @@ void EmuInstance::inputInit()
     touchX = 0;
     touchY = 0;
 
+    mcpInputMask = 0xFFF;
+    mcpInputHoldFrames = 0;
+    mcpTouchActive = false;
+    mcpTouchX = 0;
+    mcpTouchY = 0;
+    mcpTouchHoldFrames = 0;
+
     joystick = nullptr;
     controller = nullptr;
     hasRumble = false;
@@ -539,7 +546,10 @@ void EmuInstance::inputProcess()
         if (SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_X))             joyInputMask &= ~(1 << 11); // Y
     }
 
-    inputMask = keyInputMask & joyInputMask;
+    {
+        QMutexLocker locker(&mcpInputLock);
+        inputMask = keyInputMask & joyInputMask & mcpInputMask;
+    }
 
     joyHotkeyMask = 0;
     if (joystick)
@@ -575,4 +585,71 @@ void EmuInstance::touchScreen(int x, int y)
 void EmuInstance::releaseScreen()
 {
     isTouching = false;
+}
+
+void EmuInstance::setMcpButtons(melonDS::u32 pressMask, int holdFrames)
+{
+    QMutexLocker locker(&mcpInputLock);
+    mcpInputMask &= ~(pressMask & 0xFFF);
+    mcpInputHoldFrames = holdFrames;
+}
+
+void EmuInstance::releaseMcpButtons(melonDS::u32 releaseMask)
+{
+    QMutexLocker locker(&mcpInputLock);
+    if (releaseMask == 0)
+    {
+        mcpInputMask = 0xFFF;
+        mcpInputHoldFrames = 0;
+    }
+    else
+    {
+        mcpInputMask |= (releaseMask & 0xFFF);
+        if ((mcpInputMask & 0xFFF) == 0xFFF)
+            mcpInputHoldFrames = 0;
+    }
+}
+
+void EmuInstance::setMcpTouch(bool active, int x, int y, int holdFrames)
+{
+    QMutexLocker locker(&mcpInputLock);
+    mcpTouchActive = active;
+    mcpTouchX = x;
+    mcpTouchY = y;
+    mcpTouchHoldFrames = active ? holdFrames : 0;
+}
+
+void EmuInstance::clearMcpInput()
+{
+    QMutexLocker locker(&mcpInputLock);
+    mcpInputMask = 0xFFF;
+    mcpInputHoldFrames = 0;
+    mcpTouchActive = false;
+    mcpTouchHoldFrames = 0;
+}
+
+void EmuInstance::tickMcpInput()
+{
+    QMutexLocker locker(&mcpInputLock);
+    if (mcpInputHoldFrames > 0)
+    {
+        mcpInputHoldFrames--;
+        if (mcpInputHoldFrames == 0)
+            mcpInputMask = 0xFFF;
+    }
+    if (mcpTouchActive && mcpTouchHoldFrames > 0)
+    {
+        mcpTouchHoldFrames--;
+        if (mcpTouchHoldFrames == 0)
+            mcpTouchActive = false;
+    }
+}
+
+void EmuInstance::getMcpInputState(melonDS::u32& pressedButtons, bool& touchActive, int& touchX, int& touchY)
+{
+    QMutexLocker locker(&mcpInputLock);
+    pressedButtons = (~mcpInputMask) & 0xFFF;
+    touchActive = mcpTouchActive;
+    touchX = mcpTouchX;
+    touchY = mcpTouchY;
 }
