@@ -24,7 +24,12 @@ from action_macros import VALID_DIRECTIONS, ActionMacros
 from library import GameLibrary
 from memory_store import MemoryStore
 from ollama_agent import MCPStdioClient
-from pokemon_pearl_ram import PearlGameState, PearlMemoryProfile, PokemonPearlRAMReader
+from pokemon_pearl_ram import (
+    PearlGameState,
+    PearlMemoryProfile,
+    PokemonPearlRAMReader,
+    log_dialogue_if_present,
+)
 from watchdog import ProgressWatchdog
 
 DEFAULT_STATE_DIR = Path(__file__).resolve().parents[2] / "reports" / "pearl_agent"
@@ -76,6 +81,8 @@ class FastExplorerWorker:
         self.rng = random.Random(rng_seed)
         self._recorded_warps: set[tuple[int, int, int, int]] = set()
         self._recorded_matchups: set[tuple[str, str]] = set()
+        self._failed_warps_until: dict[tuple[int, int, int], int] = {}
+        self._npc_cooldown_until: dict[tuple[int, int], int] = {}
 
     def _record_map_discoveries(self, state: PearlGameState) -> None:
         if not state.game_loaded:
@@ -124,13 +131,65 @@ class FastExplorerWorker:
         res = self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=4)
         return f"battle_press:{res['pressed']}"
 
+    def _try_talk_to_npc(
+        self,
+        state: PearlGameState,
+        turn: int,
+        blocked: set[tuple[int, int]],
+    ) -> tuple[bool, str]:
+        map_id = int(state.overworld["map_id"])
+        px, py = int(state.overworld["x"]), int(state.overworld["y"])
+        npcs = state.map_events.get("npcs") or []
+        opposite = {"Up": "Down", "Down": "Up", "Left": "Right", "Right": "Left"}
+
+        for npc in npcs:
+            nid = int(npc["id"])
+            if turn < self._npc_cooldown_until.get((map_id, nid), 0):
+                continue
+            nx, ny = int(npc["x"]), int(npc["y"])
+
+            # Check if already adjacent, else pick a non-blocked adjacent tile
+            adj_candidates: list[tuple[int, int, str]] = []
+            for dname, (dx, dy) in VALID_DIRECTIONS.items():
+                ax, ay = nx + dx, ny + dy
+                if (ax, ay) == (px, py):
+                    adj_candidates.insert(0, (ax, ay, opposite[dname]))
+                    break
+                if (ax, ay) not in blocked:
+                    adj_candidates.append((ax, ay, opposite[dname]))
+
+            if not adj_candidates:
+                self._npc_cooldown_until[(map_id, nid)] = turn + 15
+                continue
+
+            ax, ay, face_dir = adj_candidates[0]
+            if (ax, ay) != (px, py):
+                nav = self.macros.navigate_to(ax, ay, max_steps=12, run=False, turn_num=turn)
+                if not nav.get("arrived"):
+                    self._npc_cooldown_until[(map_id, nid)] = turn + 15
+                    continue
+
+            self._npc_cooldown_until[(map_id, nid)] = turn + 30
+            self.macros.press_sequence([face_dir, "A", "A", "A"], hold_frames=4, delay_frames=6)
+            after = self.ram.read_state()
+            if after.game_loaded and after.story_flags_count > state.story_flags_count:
+                self.memory.add_knowledge(
+                    topic="story",
+                    fact=f"Talked to NPC #{nid} in {state.overworld.get('map_name')} (Map {map_id}) @ ({nx},{ny}) and advanced story flags.",
+                    map_id=map_id,
+                    source=f"worker:{self.memory.worker_id}",
+                )
+            return True, f"talk_npc(#{nid}@{nx},{ny})"
+        return False, ""
+
     def step(self, turn: int) -> dict[str, Any]:
         """Execute one fast exploration/battle step and return telemetry."""
         state = self.ram.read_state()
         tick = self.watchdog.on_turn(turn, state)
         self._record_map_discoveries(state)
+        log_dialogue_if_present(state, self.memory, turn)
 
-        if not state.game_loaded or state.ui_state in ("title_or_intro", "dialogue", "menu"):
+        if not state.game_loaded or not state.can_move or state.ui_state in ("title_or_intro", "dialogue", "menu", "cutscene_or_locked"):
             res = self.macros.press_sequence(["A"], hold_frames=4, delay_frames=4)
             outcome = f"press_A:{res}"
             action_name = "press_sequence"
@@ -142,31 +201,64 @@ class FastExplorerWorker:
             px = int(state.overworld["x"])
             py = int(state.overworld["y"])
             visited = self.memory.get_visited_tiles(map_id)
+            visited_maps = self.memory.get_visited_maps()
             blocked = self.memory.get_blocked_tiles(map_id)
+            warps = state.map_events.get("warps") or []
 
-            target: tuple[int, int] | None = None
-            for w in state.map_events.get("warps") or []:
+            warp_target: tuple[int, int] | None = None
+            # 1. Highest priority: enter any warp leading to an unvisited map (unless on cooldown)!
+            for w in warps:
                 wpos = (int(w["x"]), int(w["y"]))
-                if wpos not in visited and wpos not in blocked:
-                    target = wpos
+                cooldown = self._failed_warps_until.get((map_id, wpos[0], wpos[1]), 0)
+                if int(w["dest_map_id"]) not in visited_maps and wpos not in blocked and turn >= cooldown:
+                    warp_target = wpos
                     break
 
-            if target is None:
-                target = _find_nearest_frontier((px, py), visited, blocked)
+            # 2. Anti-loop escape: only warp out if inside a small/indoor room (< 100 visited tiles)
+            #    so we don't warp back indoors when exploring an outdoor town/route!
+            if warp_target is None and tick.turns_since_progress >= 8 and warps and len(visited) < 100:
+                candidates = [
+                    (int(w["x"]), int(w["y"]))
+                    for w in warps
+                    if (int(w["x"]), int(w["y"])) not in blocked
+                    and turn >= self._failed_warps_until.get((map_id, int(w["x"]), int(w["y"])), 0)
+                ]
+                if candidates:
+                    warp_target = self.rng.choice(candidates)
 
-            if target is not None and tick.turns_since_progress < 15:
-                warp_coords = {(int(w["x"]), int(w["y"])) for w in (state.map_events.get("warps") or [])}
-                if target in warp_coords:
-                    res = self.macros.enter_warp(target[0], target[1], max_steps=12, turn_num=turn)
-                    action_name = "enter_warp"
-                    outcome = f"warp({target[0]},{target[1]})->{res.get('to_map_name') or res.get('reason')}"
+            executed = False
+            if warp_target is not None:
+                res = self.macros.enter_warp(warp_target[0], warp_target[1], max_steps=16, turn_num=turn)
+                action_name = "enter_warp"
+                outcome = f"warp({warp_target[0]},{warp_target[1]})->{res.get('to_map_name') or res.get('reason')}"
+                if res.get("warped"):
+                    executed = True
                 else:
+                    self._failed_warps_until[(map_id, warp_target[0], warp_target[1])] = turn + 10
+
+            if not executed:
+                talked, talk_out = self._try_talk_to_npc(state, turn, blocked)
+                if talked:
+                    action_name = "talk_npc"
+                    outcome = talk_out
+                    executed = True
+
+            if not executed:
+                target = _find_nearest_frontier((px, py), visited, blocked)
+                if target is not None and tick.turns_since_progress < 15:
                     res = self.macros.navigate_to(target[0], target[1], max_steps=8, run=True, turn_num=turn)
                     action_name = "navigate_to"
                     outcome = f"nav({target[0]},{target[1]})->{res['reason']}"
-            else:
-                d = self.rng.choice(["Up", "Down", "Left", "Right"])
-                res = self.macros.move_steps(d, count=3, run=True, turn_num=turn)
+                    if res.get("reason") != "no_path_found":
+                        executed = True
+
+            if not executed:
+                # On large outdoor maps (e.g. Twinleaf Town), bias roaming North/Up to push toward Route 201!
+                if len(visited) >= 100:
+                    d = self.rng.choice(["Up", "Up", "Left", "Right", "Down"])
+                else:
+                    d = self.rng.choice(["Up", "Down", "Left", "Right"])
+                res = self.macros.move_steps(d, count=4, run=True, turn_num=turn)
                 action_name = "move_steps"
                 outcome = f"roam({d})->{res['stopped_reason']}"
 

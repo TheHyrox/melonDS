@@ -116,9 +116,33 @@ class ActionMacros:
         self.memory = memory_store
         self.frame_sleep = frame_sleep
 
+    def _get_frame_count(self) -> int | None:
+        try:
+            res = self.mcp.call_tool("get_status", {})
+            for blk in res.get("content", []):
+                if blk.get("type") == "text":
+                    import json as _json
+                    data = _json.loads(blk["text"])
+                    if "frame_count" in data:
+                        return int(data["frame_count"])
+        except Exception:
+            pass
+        return None
+
     def _sleep_frames(self, frames: int) -> None:
-        if self.frame_sleep > 0 and frames > 0:
-            time.sleep(frames * self.frame_sleep)
+        if self.frame_sleep <= 0 or frames <= 0:
+            return
+        start_fc = self._get_frame_count()
+        if start_fc is not None:
+            target_fc = start_fc + frames
+            deadline = time.monotonic() + max(1.0, frames * 0.05)
+            while time.monotonic() < deadline:
+                cur_fc = self._get_frame_count()
+                if cur_fc is None or cur_fc >= target_fc:
+                    return
+                time.sleep(0.005)
+            return
+        time.sleep(frames * self.frame_sleep)
 
     def move_steps(
         self,
@@ -131,16 +155,16 @@ class ActionMacros:
         dname = _canonical_direction(direction)
         dx, dy = VALID_DIRECTIONS[dname]
         steps_req = max(1, min(20, int(count)))
-        hold_frames = 8 if run else 16
+        hold_frames = 16
         buttons = [dname, "B"] if run else [dname]
 
         state = self.ram.read_state()
-        if state.game_loaded and state.ui_state != "overworld":
+        if state.game_loaded and (state.ui_state != "overworld" or not state.can_move):
             return {
                 "direction": dname,
                 "steps_requested": steps_req,
                 "steps_completed": 0,
-                "stopped_reason": f"not_in_overworld ({state.ui_state})",
+                "stopped_reason": f"cannot_move_in_state:{state.ui_state}",
                 "position": state.overworld,
             }
 
@@ -190,6 +214,7 @@ class ActionMacros:
                 break
 
             completed += 1
+            self.memory.unmark_blocked_tile(new_map, new_x, new_y)
             self.memory.record_visited_tile(new_map, new_x, new_y, turn_num)
             state = new_state
 
@@ -242,6 +267,17 @@ class ActionMacros:
 
             blocked = self.memory.get_blocked_tiles(start_map)
             path = astar_path((cur_x, cur_y), (target_x, target_y), blocked)
+            if not path and blocked:
+                # Moving NPCs can temporarily poison blocked_tiles; retry ignoring stale blocks once.
+                fallback_path = astar_path((cur_x, cur_y), (target_x, target_y), set())
+                if fallback_path:
+                    cx_f, cy_f = cur_x, cur_y
+                    for d_f in fallback_path:
+                        dx_f, dy_f = VALID_DIRECTIONS[d_f]
+                        cx_f += dx_f
+                        cy_f += dy_f
+                        self.memory.unmark_blocked_tile(start_map, cx_f, cy_f)
+                    path = fallback_path
             if not path:
                 return {
                     "arrived": False,

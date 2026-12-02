@@ -121,6 +121,20 @@ class MemoryStore:
                 outcome TEXT NOT NULL,
                 PRIMARY KEY (worker_id, turn)
             );
+
+            CREATE TABLE IF NOT EXISTS dialogues (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                worker_id TEXT NOT NULL,
+                turn INTEGER NOT NULL,
+                timestamp REAL NOT NULL,
+                created_at TEXT NOT NULL,
+                map_id INTEGER,
+                map_name TEXT NOT NULL,
+                x INTEGER,
+                y INTEGER,
+                speaker TEXT NOT NULL,
+                text TEXT NOT NULL
+            );
             """
         )
         now = _utc_now()
@@ -329,6 +343,13 @@ class MemoryStore:
         ).fetchall()
         return {(int(r["x"]), int(r["y"])) for r in rows}
 
+    def get_visited_maps(self) -> set[int]:
+        rows = self.conn.execute(
+            "SELECT DISTINCT map_id FROM visited_tiles WHERE worker_id = ?",
+            (self.worker_id,),
+        ).fetchall()
+        return {int(r["map_id"]) for r in rows}
+
     def mark_blocked_tile(self, map_id: int, x: int, y: int) -> None:
         self.conn.execute(
             "INSERT OR REPLACE INTO blocked_tiles (map_id, x, y, updated_at) VALUES (?, ?, ?, ?)",
@@ -396,6 +417,58 @@ class MemoryStore:
         for row in out:
             row["action_args"] = json.loads(row.pop("action_args_json"))
         return out
+
+    # --- Dialogue Timeline & NPC Log ---
+
+    def record_dialogue(
+        self,
+        *,
+        turn: int,
+        map_id: int | None,
+        map_name: str,
+        x: int | None,
+        y: int | None,
+        speaker: str,
+        text: str,
+    ) -> int | None:
+        clean = text.strip()
+        if not clean:
+            return None
+        last = self.conn.execute(
+            "SELECT id, text FROM dialogues WHERE worker_id = ? ORDER BY id DESC LIMIT 1",
+            (self.worker_id,),
+        ).fetchone()
+        if last and last["text"] == clean:
+            return int(last["id"])
+        cur = self.conn.execute(
+            """
+            INSERT INTO dialogues (worker_id, turn, timestamp, created_at, map_id, map_name, x, y, speaker, text)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (self.worker_id, turn, time.time(), _utc_now(), map_id, map_name, x, y, speaker, clean),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def get_dialogues(self, limit: int = 100, worker_only: bool = False) -> list[dict[str, Any]]:
+        if worker_only:
+            rows = self.conn.execute(
+                "SELECT * FROM dialogues WHERE worker_id = ? ORDER BY id DESC LIMIT ?",
+                (self.worker_id, limit),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM dialogues ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_dialogue_count(self) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM dialogues WHERE worker_id = ?",
+            (self.worker_id,),
+        ).fetchone()
+        return int(row["cnt"]) if row else 0
 
     # --- Markdown Snapshot ---
 

@@ -226,6 +226,8 @@ class PearlMemoryProfile:
     event_flags_offset: int = 0x0FB0
     event_flags_len: int = 64
     map_events_offset: int = 0x23CA0
+    dialogue_ptr_offset: int = 0x29780
+    task_lock_offset: int = 0x2949C
     dialogue_active_offset: int | None = None
     menu_active_offset: int | None = None
     in_battle_offset: int = 0x28588
@@ -253,6 +255,8 @@ class PearlGameState:
     map_events: dict[str, list[dict[str, Any]]] = field(
         default_factory=lambda: {"warps": [], "npcs": [], "interactables": []}
     )
+    dialogue_text: str = ""
+    can_move: bool = True
     story_flags_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
@@ -307,7 +311,49 @@ class PearlGameState:
         if inter:
             i_str = ", ".join(f"({it['x']},{it['y']})" for it in inter[:10])
             lines.append(f"Interactables: {i_str}")
+        if self.dialogue_text:
+            lines.append(f'Dialogue: "{self.dialogue_text}"')
+        if not self.can_move:
+            lines.append("CONTROL LOCKED (dialogue/cutscene/menu active): You CANNOT walk right now! Use press_sequence(['A']) or ['B'] to advance.")
         return "\n".join(lines)
+
+
+def infer_dialogue_speaker(state: PearlGameState) -> str:
+    """Infer the nearest NPC or interactable object for an active dialogue."""
+    if not state.game_loaded:
+        return "System/Intro"
+    px = int(state.overworld.get("x", 0))
+    py = int(state.overworld.get("y", 0))
+    best_npc = None
+    best_dist = 99
+    for npc in state.map_events.get("npcs") or []:
+        d = abs(int(npc["x"]) - px) + abs(int(npc["y"]) - py)
+        if d <= 2 and d < best_dist:
+            best_dist = d
+            best_npc = npc
+    if best_npc is not None:
+        return f"NPC #{best_npc['id']} @ ({best_npc['x']},{best_npc['y']})"
+    for it in state.map_events.get("interactables") or []:
+        d = abs(int(it["x"]) - px) + abs(int(it["y"]) - py)
+        if d <= 2:
+            return f"Object/Sign @ ({it['x']},{it['y']})"
+    return "System/Event"
+
+
+def log_dialogue_if_present(state: PearlGameState, memory: Any, turn: int) -> None:
+    """Persist active RAM dialogue text to MemoryStore attached to speaker and timeline."""
+    if not state.dialogue_text:
+        return
+    ov = state.overworld if state.game_loaded else {}
+    memory.record_dialogue(
+        turn=turn,
+        map_id=ov.get("map_id"),
+        map_name=ov.get("map_name", "Title/Intro"),
+        x=ov.get("x"),
+        y=ov.get("y"),
+        speaker=infer_dialogue_speaker(state),
+        text=state.dialogue_text,
+    )
 
 
 def render_local_ascii_map(
@@ -353,6 +399,54 @@ def render_local_ascii_map(
         rows.append(f"y={y:>3}: " + " ".join(cells))
     legend = "Legend: @=You W=Warp/Stairs/Door N=NPC I=Interactable #=Blocked .=Visited ?=Unexplored"
     return "\n".join(rows + [legend])
+
+
+_GEN4_PUNCT: dict[int, str] = {
+    0x01AB: "!",
+    0x01AC: "?",
+    0x01AD: ".",
+    0x01AE: "-",
+    0x01AF: "...",
+    0x01B0: "\"",
+    0x01B1: "\"",
+    0x01B2: "'",
+    0x01B3: "'",
+    0x01B4: "(M)",
+    0x01B5: "(F)",
+    0x01B6: "$",
+    0x01B7: ",",
+    0x01B8: "x",
+    0x01B9: "/",
+    0x01BA: "(",
+    0x01BB: ")",
+    0x01DE: " ",
+    0xE000: "\n",
+    0x25BC: "\n",
+    0x25BD: "\n",
+}
+
+
+def decode_gen4_text(raw: bytes) -> str:
+    """Decode Gen 4 16-bit character encoding into clean UTF-8 text."""
+    chars: list[str] = []
+    for off in range(0, len(raw) - 1, 2):
+        code = struct.unpack_from("<H", raw, off)[0]
+        if code == 0xFFFF:
+            break
+        if code == 0xFFFE:
+            # Control/variable tag: skip tag
+            continue
+        if 0x0121 <= code <= 0x012A:
+            chars.append(chr(ord("0") + (code - 0x0121)))
+        elif 0x012B <= code <= 0x0144:
+            chars.append(chr(ord("A") + (code - 0x012B)))
+        elif 0x0145 <= code <= 0x015E:
+            chars.append(chr(ord("a") + (code - 0x0145)))
+        elif code in _GEN4_PUNCT:
+            chars.append(_GEN4_PUNCT[code])
+        elif code == 0x0000:
+            continue
+    return " ".join("".join(chars).split())
 
 
 def _is_valid_ds_ram_ptr(ptr: int) -> bool:
@@ -413,6 +507,20 @@ class PokemonPearlRAMReader:
         if self.library is not None:
             return self.library.get_map_name(map_id)
         return f"Map#{map_id}"
+
+    def _read_dialogue_text(self, ptr_addr: int) -> str:
+        try:
+            str_ptr = self._read_u32(ptr_addr)
+            if not _is_valid_ds_ram_ptr(str_ptr):
+                return ""
+            hdr = self._read_bytes(str_ptr, 8)
+            cap, length = struct.unpack_from("<HH", hdr, 0)
+            if cap == 0 or cap > 2048 or length == 0 or length > cap:
+                return ""
+            raw = self._read_bytes(str_ptr + 8, min(length * 2, 1024))
+            return decode_gen4_text(raw)
+        except Exception:
+            return ""
 
     def _read_map_events(self, header_addr: int) -> dict[str, list[dict[str, Any]]]:
         events: dict[str, list[dict[str, Any]]] = {"warps": [], "npcs": [], "interactables": []}
@@ -519,7 +627,8 @@ class PokemonPearlRAMReader:
 
             in_battle_raw = self._read_u8(base + p.in_battle_offset)
             in_battle = in_battle_raw in (1, 2, 3, 4)
-            dialogue_active = (
+            dialogue_text = self._read_dialogue_text(base + p.dialogue_ptr_offset)
+            dialogue_active = bool(dialogue_text) or (
                 p.dialogue_active_offset is not None
                 and self._read_u8(base + p.dialogue_active_offset) == 1
             )
@@ -544,12 +653,19 @@ class PokemonPearlRAMReader:
 
             if in_battle:
                 ui_state = "battle"
+                can_move = False
             elif dialogue_active:
                 ui_state = "dialogue"
+                can_move = False
             elif menu_active:
                 ui_state = "menu"
+                can_move = False
+            elif self._read_u32(base + p.task_lock_offset) != 0:
+                ui_state = "cutscene_or_locked"
+                can_move = False
             else:
                 ui_state = "overworld"
+                can_move = True
 
             map_events = self._read_map_events(base + p.map_events_offset)
 
@@ -570,6 +686,8 @@ class PokemonPearlRAMReader:
                 party=party,
                 battle=battle_info,
                 map_events=map_events,
+                dialogue_text=dialogue_text,
+                can_move=can_move,
                 story_flags_count=story_flags_count,
             )
         except Exception:

@@ -17,6 +17,7 @@ class WatchdogTick:
     progress_score: float
     score_delta: float
     turns_since_progress: int
+    loop_penalty: float = 0.0
     stuck_alert: str | None = None
     reflection_trigger: str | None = None
     savestate_path: str | None = None
@@ -47,6 +48,7 @@ class ProgressWatchdog:
         self.best_score: float = 0.0
         self.last_score: float = 0.0
         self.turns_since_progress: int = 0
+        self.repeat_tile_streak: int = 0
         self.ring_idx: int = 0
         self.last_savestate_time: float = 0.0
 
@@ -55,10 +57,16 @@ class ProgressWatchdog:
         self._prev_hp_ratio: float = 1.0
         self._blackout_reported: bool = False
 
+    def current_loop_penalty(self) -> float:
+        if self.repeat_tile_streak < 3:
+            return 0.0
+        return round(min(25.0, (self.repeat_tile_streak - 2) * 0.5), 2)
+
     def compute_progress_score(self, state: Any) -> float:
-        """Compute automatic progress score from RAM + visited spatial memory."""
+        """Compute automatic progress score from RAM + exploration reward - loop penalty."""
         stats = self.memory.get_visited_stats()
-        score = stats["unique_tiles"] * 1.0 + stats["unique_maps"] * 50.0
+        dlg_count = self.memory.get_dialogue_count() if hasattr(self.memory, "get_dialogue_count") else 0
+        score = stats["unique_tiles"] * 2.0 + stats["unique_maps"] * 150.0 + dlg_count * 25.0
 
         if getattr(state, "game_loaded", False):
             ov = state.overworld or {}
@@ -70,11 +78,12 @@ class ProgressWatchdog:
 
             score += (
                 badges_count * 500.0
-                + len(party) * 100.0
-                + story_flags * 25.0
+                + len(party) * 200.0
+                + story_flags * 50.0
                 + total_xp * 0.05
                 + total_levels * 10.0
             )
+        score = max(0.0, score - self.current_loop_penalty())
         return round(score, 2)
 
     def _maybe_save_ring_state(self, now: float) -> str | None:
@@ -136,8 +145,13 @@ class ProgressWatchdog:
         if getattr(state, "game_loaded", False) and state.ui_state == "overworld":
             ov = state.overworld
             if "map_id" in ov and "x" in ov and "y" in ov:
-                self.memory.record_visited_tile(int(ov["map_id"]), int(ov["x"]), int(ov["y"]), turn)
+                is_new = self.memory.record_visited_tile(int(ov["map_id"]), int(ov["x"]), int(ov["y"]), turn)
+                if is_new:
+                    self.repeat_tile_streak = 0
+                else:
+                    self.repeat_tile_streak += 1
 
+        loop_penalty = self.current_loop_penalty()
         score = self.compute_progress_score(state)
         delta = round(score - self.last_score, 2)
         self.last_score = score
@@ -161,6 +175,7 @@ class ProgressWatchdog:
             progress_score=score,
             score_delta=delta,
             turns_since_progress=self.turns_since_progress,
+            loop_penalty=loop_penalty,
             stuck_alert=stuck_alert,
             reflection_trigger=reflection_trigger,
             savestate_path=savestate_path,

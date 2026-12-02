@@ -37,6 +37,7 @@ from pokemon_pearl_ram import (
     PearlGameState,
     PearlMemoryProfile,
     PokemonPearlRAMReader,
+    log_dialogue_if_present,
     render_local_ascii_map,
 )
 from watchdog import ProgressWatchdog, WatchdogTick
@@ -191,13 +192,16 @@ Before every turn, you receive:
 2. A live DS screenshot.
 3. Your persistent Scratchpad (goals + last 10 actions) and relevant Long-Term Knowledge.
 
-## How to Play Efficiently
+## How to Play Efficiently (Sinnoh Region — Pokémon Pearl)
+- You are in **Sinnoh** (Twinleaf Town → Rival's House → Route 201 → Lake Verity → Sandgem Town → Oreburgh). Never invent Kanto locations like Route 22.
 - In the overworld, you receive an ASCII Local Map (`@`=You, `W`=Warp/Stairs/Door, `N`=NPC, `I`=Interactable, `#`=Blocked, `.`=Visited, `?`=Unexplored) plus exact `(x, y)` coordinates for every Warp, NPC, and Interactable!
 - To leave a room or building, call `enter_warp(x, y)` on a `W` (stairs/door) tile — it walks onto the mat and takes the extra step into the stairs/door to trigger the map change. To talk to an NPC (`N`) or inspect an object (`I`), walk next to it and press `A`.
+- **DO NOT** use `tap_screen` in the overworld (the bottom Pokéball is idle; touchscreen is ONLY for battles, Pokétch, or naming screens).
+- **DO NOT** call `wait_seconds` in the overworld; only use it during black-screen fades/cutscenes.
 - Use `move_steps` or `navigate_to(x, y)` in the overworld instead of pressing one tile at a time.
 - Use `press_sequence` to advance dialogue (`["A"]` or `["A", "A"]`) or navigate menus.
 - In battles, use `check_type_matchup` or `search_library` to pick super-effective moves and avoid 0x/0.5x moves.
-- Save important discoveries with `save_knowledge` and keep your goal current with `update_goal`.
+- Save important story/map discoveries with `save_knowledge` and keep your goal current with `update_goal`.
 - Keep your internal reasoning brief (1–3 short sentences) and ALWAYS call a tool immediately."""
 
 
@@ -297,7 +301,7 @@ def build_turn_prompt(
     reflections = memory.get_recent_reflections(limit=2)
 
     lines = [
-        f"=== TURN {turn} | Progress Score: {tick.progress_score} (delta {tick.score_delta:+}) | Stuck Turns: {tick.turns_since_progress} ===",
+        f"=== TURN {turn} | Progress Score: {tick.progress_score} (delta {tick.score_delta:+}) | Loop Penalty: -{tick.loop_penalty} | Stuck Turns: {tick.turns_since_progress} ===",
         "",
         "## RAM Summary",
         state.to_summary(),
@@ -336,8 +340,20 @@ def build_turn_prompt(
             for lesson in r["lessons"][:2]:
                 lines.append(f"- (T{r['turn']} {r['trigger']}) {lesson}")
 
+    recent_dialogs = memory.get_dialogues(limit=4)
+    if recent_dialogs:
+        lines.append("")
+        lines.append("## Recent NPC/Object Dialogues")
+        for d in recent_dialogs:
+            lines.append(f"- [{d['map_name']} | {d['speaker']}]: \"{d['text'][:140]}\"")
+
     if tick.stuck_alert:
         lines.extend(["", tick.stuck_alert])
+    elif tick.turns_since_progress >= 6 and state.game_loaded and (state.map_events.get("warps") or []):
+        lines.extend([
+            "",
+            "[HINT: You are losing score to loop penalties on this map. Use enter_warp(x, y) on a Warp/Stairs/Door (W) to explore a new map!]",
+        ])
 
     lines.extend(["", "Inspect the screenshot and RAM state above, then call the best tool(s) to advance."])
     return "\n".join(lines)
@@ -375,15 +391,21 @@ def run_reflection(
     try:
         trajectory = memory.get_recent_turns(limit=25)
         pad = memory.get_scratchpad()
+        recent_dialogs = memory.get_dialogues(limit=8)
         traj_lines = [
             f"T{t['turn']} | {t['ui_state']} Map={t['map_id']} ({t['x']},{t['y']}) Score={t['progress_score']} | {t['action_name']} -> {t['outcome'][:80]}"
             for t in trajectory
+        ]
+        dlg_lines = [
+            f"- [{d['map_name']} | {d['speaker']}]: \"{d['text'][:160]}\""
+            for d in recent_dialogs
         ]
         prompt = (
             f"Reflection Trigger: {trigger} at Turn {turn}.\n"
             f"Current Goal: {pad['current_goal']} | Sub-Goal: {pad['sub_goal']}\n"
             f"Current State: {state.to_summary()}\n\n"
-            "Last trajectory:\n"
+            + ("Recent Dialogues:\n" + "\n".join(dlg_lines) + "\n\n" if dlg_lines else "")
+            + "Last trajectory:\n"
             + ("\n".join(traj_lines) if traj_lines else "(no turns recorded)")
             + "\n\nRespond ONLY with valid JSON:\n"
             '{"summary": "short 1-2 sentence summary", "lessons": ["lesson 1", "lesson 2"], '
@@ -393,7 +415,14 @@ def run_reflection(
         resp = ollama.chat(
             model=model,
             messages=[
-                {"role": "system", "content": "You are reflecting on your Pokémon Pearl gameplay trajectory to extract 1-3 concrete lessons."},
+                {
+                    "role": "system",
+                    "content": (
+                        "You are reflecting on your Pokémon Pearl (Sinnoh) gameplay trajectory to extract 1-3 concrete, "
+                        "actionable lessons. Focus on concrete next actions (talking to NPCs, entering warps, moving to Route 201 / Lake Verity). "
+                        "Never invent Kanto locations or passive 'visual scan' sub-goals."
+                    ),
+                },
                 {"role": "user", "content": prompt},
             ],
             tools=None,
@@ -466,6 +495,7 @@ def run_single_turn(
     """Execute one complete Perceive -> Watchdog -> (Reflect) -> Think -> Act -> Record turn."""
     state = ram_reader.read_state()
     tick = watchdog.on_turn(turn, state)
+    log_dialogue_if_present(state, memory, turn)
 
     reflection_result = None
     if tick.reflection_trigger:
@@ -517,23 +547,36 @@ def run_single_turn(
         think=think,
         num_predict=num_predict,
     )
-    assistant_msg = resp.get("message", {})
-    content = assistant_msg.get("content", "") or ""
-    raw_tool_calls = assistant_msg.get("tool_calls") or []
+    def _extract_calls(r: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+        amsg = r.get("message", {})
+        cnt = amsg.get("content", "") or ""
+        raw_tc = amsg.get("tool_calls") or []
+        calls: list[dict[str, Any]] = []
+        if native_tools and raw_tc:
+            for tc in raw_tc:
+                fn = tc.get("function", {})
+                fn_args = fn.get("arguments") or {}
+                if isinstance(fn_args, str):
+                    try:
+                        fn_args = json.loads(fn_args)
+                    except json.JSONDecodeError:
+                        fn_args = {}
+                calls.append({"name": fn.get("name", ""), "arguments": fn_args})
+        else:
+            calls = parse_prompt_tool_calls(cnt)
+        return calls, amsg, cnt
 
-    parsed_calls: list[dict[str, Any]] = []
-    if native_tools and raw_tool_calls:
-        for tc in raw_tool_calls:
-            fn = tc.get("function", {})
-            fn_args = fn.get("arguments") or {}
-            if isinstance(fn_args, str):
-                try:
-                    fn_args = json.loads(fn_args)
-                except json.JSONDecodeError:
-                    fn_args = {}
-            parsed_calls.append({"name": fn.get("name", ""), "arguments": fn_args})
-    else:
-        parsed_calls = parse_prompt_tool_calls(content)
+    parsed_calls, assistant_msg, content = _extract_calls(resp)
+    if not parsed_calls and resp.get("done_reason") == "length":
+        terse_msg = {"role": "user", "content": user_prompt + "\n\nRespond IMMEDIATELY with a single tool call. No long reasoning."}
+        resp = ollama.chat(
+            model=model,
+            messages=[{"role": "system", "content": sys_content}, terse_msg],
+            tools=ollama_tools,
+            think=think,
+            num_predict=num_predict,
+        )
+        parsed_calls, assistant_msg, content = _extract_calls(resp)
 
     outcomes: list[str] = []
     last_action_name = "none"

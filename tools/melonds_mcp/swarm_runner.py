@@ -73,6 +73,7 @@ def main() -> int:
     parser.add_argument("--headless", action="store_true", default=True, help="Run melonDS with QT_QPA_PLATFORM=offscreen.")
     parser.add_argument("--gui", action="store_true", help="Disable offscreen mode and show melonDS windows.")
     parser.add_argument("--no-screenshot", action="store_true", help="Run VLM in RAM-only mode.")
+    parser.add_argument("--reflect-every", type=int, default=50, help="Run VLM reflection every N turns.")
     parser.add_argument("--savestate", help="Optional .ml1 savestate to load into every worker on startup.")
     args = parser.parse_args()
 
@@ -137,6 +138,7 @@ def main() -> int:
             "--memory-db", str(shared_db),
             "--savestate-dir", str(state_dir / "worker_0" / "savestates"),
             "--vis-html", str(state_dir / "map_view.html"),
+            "--reflect-every", str(args.reflect_every),
             "--fast-forward",
             "--verbose",
         ]

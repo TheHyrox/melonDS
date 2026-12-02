@@ -241,6 +241,15 @@ def test_ram_reader_and_pkm_decryption() -> None:
     ascii_map = render_local_ascii_map(st1, visited_tiles={(12, 17)}, blocked_tiles={(11, 18)})
     assert "@" in ascii_map and "W" in ascii_map and "N" in ascii_map and "I" in ascii_map and "#" in ascii_map and "." in ascii_map
     assert "Twinleaf Town" in st1.to_summary()
+    assert st1.can_move is True
+
+    # Cutscene / input lock via task_lock_offset
+    mcp.write_u32(base + profile.task_lock_offset, base + 0x2967C)
+    st_lock = reader.read_state()
+    assert st_lock.ui_state == "cutscene_or_locked"
+    assert st_lock.can_move is False
+    assert "CONTROL LOCKED" in st_lock.to_summary()
+    mcp.write_u32(base + profile.task_lock_offset, 0)
 
     # Battle state
     opp_pkm = encrypt_gen4_pkm(pid=0xAABBCCDD, species_id=399, level=3, hp=15, max_hp=15, moves=[(33, 35)])
@@ -406,6 +415,7 @@ def test_watchdog_and_agent_loop() -> None:
         t4 = wd.on_turn(4, reader.read_state(), now=165.0)
         assert t4.savestate_path is not None and t4.savestate_path.endswith("ring_1.ml1")
         assert t4.stuck_alert is not None
+        assert t4.loop_penalty > 0 and t4.score_delta < 0
         assert "stuck in the same area" in t4.stuck_alert
 
         # Turn 5: periodic reflection + end-to-end run_single_turn
@@ -474,6 +484,19 @@ def test_multi_worker_fast_explorer_and_visualizer() -> None:
             info = explorer.step(1)
             assert info["worker_id"] == "fast-1"
             assert len(m1.search_knowledge("Player's House 1F")) == 1
+            assert lib.get_map_name(411) == "Twinleaf Town"
+
+            # NPC interaction + cooldown
+            obj_ptr = base + 0x24100
+            obj_buf = bytearray(32)
+            struct.pack_into("<H", obj_buf, 0, 7)
+            struct.pack_into("<HH", obj_buf, 0x18, 7, 6)
+            mcp.write_ram(obj_ptr, bytes(obj_buf))
+            mcp.write_ram(base + profile.map_events_offset, struct.pack("<8I", 0, 1, 0, 0, 0, obj_ptr, 0, 0))
+            talked1, out1 = explorer._try_talk_to_npc(reader.read_state(), turn=2, blocked=set())
+            talked2, _ = explorer._try_talk_to_npc(reader.read_state(), turn=3, blocked=set())
+            assert talked1 is True and "#7" in out1
+            assert talked2 is False  # on cooldown
 
             # Visualizer HTML + RAM-only play_agent turn
             vis_path = Path(td) / "map_view.html"
@@ -503,6 +526,22 @@ def test_multi_worker_fast_explorer_and_visualizer() -> None:
 
             out_direct = write_map_html(Path(td) / "direct.html", state=reader.read_state(), memory=m1)
             assert out_direct.is_file()
+
+            from dashboard import write_dashboard_html
+            # Write a Gen 4 dialogue string ("TV") at dialogue_ptr_offset and verify capture + dashboard
+            str_ptr = base + 0x25000
+            mcp.write_u32(base + profile.dialogue_ptr_offset, str_ptr)
+            mcp.write_ram(str_ptr, struct.pack("<HHI3H", 1024, 3, 0, 0x013E, 0x0140, 0xFFFF))
+            st_dlg = reader.read_state()
+            assert st_dlg.ui_state == "dialogue" and st_dlg.dialogue_text == "TV"
+            from pokemon_pearl_ram import log_dialogue_if_present
+            log_dialogue_if_present(st_dlg, m1, turn=9)
+            assert len(m1.get_dialogues(10)) == 1
+
+            dash_path = write_dashboard_html(db_path, Path(td) / "dashboard.html")
+            dash_html = dash_path.read_text(encoding="utf-8")
+            assert "vlm-0" in dash_html and "fast-1" in dash_html and "Map 415" in dash_html
+            assert "Dialogue Timeline" in dash_html and "TV" in dash_html
         finally:
             m1.close()
             m2.close()
