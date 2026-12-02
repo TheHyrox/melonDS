@@ -28,4 +28,6 @@ freebios/build/
 reports/pearl_agent/agent_memory.sqlite
 reports/pearl_agent/knowledge_base.md
 tools/melonds_mcp/README.md
-/home/hyrox/Documents/Code/melonMCP/tools/melonds_mcp/__pycache__
+tools/melonds_mcp/__pycache__/*
+Pokemon - Pearl Version (USA) (Rev 5).nds
+Pokemon - Pearl Version (USA) (Rev 5).sav

@@ -327,6 +327,7 @@ def run_reflection(
     memory: MemoryStore,
     model: str,
     think: bool | None = None,
+    num_predict: int = 2048,
 ) -> dict[str, Any]:
     """Pause gameplay, review trajectory, extract 1-3 lessons, and update Knowledge Base."""
     try:
@@ -360,6 +361,7 @@ def run_reflection(
             ],
             tools=None,
             think=think,
+            num_predict=num_predict,
         )
         raw_text = (resp.get("message", {}).get("content", "") or "").strip()
         parsed = _extract_json_block(raw_text)
@@ -419,6 +421,7 @@ def run_single_turn(
     native_tools: bool,
     screenshot_max_width: int = 256,
     think: bool | None = None,
+    num_predict: int = 2048,
     verbose: bool = False,
 ) -> dict[str, Any]:
     """Execute one complete Perceive -> Watchdog -> (Reflect) -> Think -> Act -> Record turn."""
@@ -436,6 +439,7 @@ def run_single_turn(
             memory=memory,
             model=model,
             think=think,
+            num_predict=num_predict,
         )
 
     sys_content = BASE_SYSTEM_PROMPT if native_tools else build_prompt_tool_system(AGENT_TOOLS)
@@ -452,7 +456,13 @@ def run_single_turn(
     ]
 
     ollama_tools = mcp_tools_to_ollama(AGENT_TOOLS) if native_tools else None
-    resp = ollama.chat(model=model, messages=messages, tools=ollama_tools, think=think)
+    resp = ollama.chat(
+        model=model,
+        messages=messages,
+        tools=ollama_tools,
+        think=think,
+        num_predict=num_predict,
+    )
     assistant_msg = resp.get("message", {})
     content = assistant_msg.get("content", "") or ""
     raw_tool_calls = assistant_msg.get("tool_calls") or []
@@ -477,6 +487,12 @@ def run_single_turn(
 
     if not parsed_calls:
         outcomes.append(f"no_tool_call: {content[:120]}")
+        if verbose:
+            done_reason = resp.get("done_reason")
+            thinking_snip = (assistant_msg.get("thinking") or "")[:200]
+            sys.stderr.write(
+                f"[T{turn}] no_tool_call (done_reason={done_reason}) thinking={thinking_snip!r}\n"
+            )
     else:
         for call in parsed_calls[:3]:
             tname = call["name"]
@@ -532,7 +548,7 @@ def run_single_turn(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Autonomous Play & Investigate Mode agent for Pokémon Pearl.")
-    parser.add_argument("--model", default=os.environ.get("OLLAMA_MODEL", "gemma3:12b"))
+    parser.add_argument("--model", default=os.environ.get("OLLAMA_MODEL", "qwen3-vl:4b"))
     parser.add_argument("--ollama-url", default=os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434"))
     parser.add_argument("--mcp-host", default=os.environ.get("MELONDS_MCP_HOST", "127.0.0.1"))
     parser.add_argument("--mcp-port", type=int, default=int(os.environ.get("MELONDS_MCP_PORT", "7878")))
@@ -543,6 +559,7 @@ def main() -> int:
     parser.add_argument("--stuck-turns", type=int, default=40)
     parser.add_argument("--reflect-every", type=int, default=50)
     parser.add_argument("--screenshot-max-width", type=int, default=256)
+    parser.add_argument("--num-predict", type=int, default=2048, help="Max tokens per Ollama response (keep >=1024 for thinking VLMs).")
     parser.add_argument("--tool-mode", choices=["auto", "native", "prompt"], default="auto")
     parser.add_argument("--think", action="store_true")
     parser.add_argument("--profile", help="Optional JSON file overriding PearlMemoryProfile offsets.")
@@ -603,6 +620,7 @@ def main() -> int:
                 native_tools=native_tools,
                 screenshot_max_width=args.screenshot_max_width,
                 think=think_param,
+                num_predict=args.num_predict,
                 verbose=args.verbose,
             )
             print(

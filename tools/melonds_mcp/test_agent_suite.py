@@ -112,7 +112,14 @@ class FakeOllamaClient:
         self.responses = list(responses)
         self.requests: list[list[dict[str, Any]]] = []
 
-    def chat(self, model: str, messages: list[dict[str, Any]], tools: Any = None, think: Any = None) -> dict[str, Any]:
+    def chat(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: Any = None,
+        think: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         self.requests.append(messages)
         if not self.responses:
             return {"message": {"content": '<tool_call>{"name": "wait_seconds", "arguments": {"seconds": 0.5}}</tool_call>'}}
@@ -184,9 +191,15 @@ def test_ram_reader_and_pkm_decryption() -> None:
     assert st0.game_loaded is False
     assert st0.ui_state == "title_or_intro"
 
-    # 3. Populate RAM with valid overworld + party + battle
+    # 2b. Valid base pointer on title screen (map_id == 0) -> title_or_intro
     base = 0x02200000
     mcp.write_u32(profile.base_ptr_addr, base)
+    mcp.write_u16(base + profile.map_id_offset, 0)
+    st0b = reader.read_state()
+    assert st0b.game_loaded is False
+    assert st0b.ui_state == "title_or_intro"
+
+    # 3. Populate RAM with valid overworld + party + battle
     mcp.write_u16(base + profile.map_id_offset, 331)  # Twinleaf Town
     mcp.write_s16(base + profile.x_offset, 12)
     mcp.write_s16(base + profile.y_offset, 18)

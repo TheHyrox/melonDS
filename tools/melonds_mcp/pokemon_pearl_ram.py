@@ -365,6 +365,8 @@ class PokemonPearlRAMReader:
 
         try:
             map_id = self._read_u16(base + p.map_id_offset)
+            if map_id == 0 or map_id > 600:
+                return PearlGameState(game_loaded=False, ui_state="title_or_intro")
             x = self._read_s16(base + p.x_offset)
             y = self._read_s16(base + p.y_offset)
             z = self._read_s16(base + p.z_offset)
