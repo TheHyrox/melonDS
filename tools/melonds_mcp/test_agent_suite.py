@@ -559,6 +559,376 @@ def test_multi_worker_fast_explorer_and_visualizer() -> None:
     print("[PASS] Multi-worker MemoryStore, FastExplorerWorker, RAM-only mode & MapVisualizer tests")
 
 
+def test_anti_stagnation_fixes() -> None:
+    from ollama_agent import parse_prompt_tool_calls
+    from play_agent import dispatch_agent_tool
+    from fast_explorer import FastExplorerWorker
+    from memory_store import MemoryStore
+    from action_macros import ActionMacros
+    from library import GameLibrary
+    from watchdog import ProgressWatchdog
+    from pokemon_pearl_ram import PearlMemoryProfile, PokemonPearlRAMReader, PearlGameState
+
+    # 1. Malformed tool_call markers from VLM
+    c1 = parse_prompt_tool_calls('```tool_call>{"name": "navigate_to", "arguments": {"x": 111, "y": 864}}</tool_call>')
+    assert len(c1) == 1 and c1[0]["name"] == "navigate_to" and c1[0]["arguments"]["x"] == 111
+    c2 = parse_prompt_tool_calls('```tool_call>\n{\n  "name": "move_steps",\n  "arguments": {"direction": "Right", "count": 2}\n}')
+    assert len(c2) == 1 and c2[0]["name"] == "move_steps" and c2[0]["arguments"]["count"] == 2
+
+    with tempfile.TemporaryDirectory() as td:
+        db_path = Path(td) / "mem.sqlite"
+        mem = MemoryStore(db_path, worker_id="test-anti")
+        try:
+            # 2. Reflection cap per map_id keeps at most 3, without touching warp facts
+            mem.add_knowledge("warp", "Warp at (2,3) -> Map 413", map_id=412, source="worker:fast-1")
+            for i in range(6):
+                mem.add_knowledge("reflection", f"Lesson {i}", map_id=412, source="reflection")
+            rows = mem.conn.execute("SELECT topic, fact FROM knowledge WHERE map_id = 412").fetchall()
+            refl_rows = [r for r in rows if r["topic"] == "reflection"]
+            warp_rows = [r for r in rows if r["topic"] == "warp"]
+            assert len(refl_rows) == 3, f"Expected 3 reflections, got {len(refl_rows)}"
+            assert len(warp_rows) == 1
+
+            # 3. dispatch_agent_tool handles missing enter_warp coords & steps_requested alias
+            mcp = FakeMCPClient()
+            lib = GameLibrary(memory_store=mem)
+            profile = PearlMemoryProfile()
+            reader = PokemonPearlRAMReader(mcp, library=lib, profile=profile)
+            macros = ActionMacros(mcp, reader, mem, frame_sleep=0.0)
+            st = PearlGameState(game_loaded=False, ui_state="overworld", overworld={"map_id": 412, "x": 2, "y": 3})
+
+            bad_warp = dispatch_agent_tool("enter_warp", {"warped": True}, macros=macros, library=lib, memory=mem, state=st, turn_num=1)
+            assert bad_warp.get("warped") is False and "error" in bad_warp
+
+            mv = dispatch_agent_tool("move_steps", {"direction": "Right", "steps_requested": 3}, macros=macros, library=lib, memory=mem, state=st, turn_num=2)
+            assert mv["steps_requested"] == 3
+
+            # 4. FastExplorerWorker handles emulator_unavailable without spamming A and advances fainted battle text
+            wd = ProgressWatchdog(mcp, mem, savestate_dir=Path(td) / "ss")
+            worker = FastExplorerWorker(mcp, reader, macros, lib, mem, wd, rng_seed=1)
+            st_unavail = PearlGameState(game_loaded=False, ui_state="emulator_unavailable")
+            worker.ram.read_state = lambda: st_unavail  # type: ignore[assignment]
+            res_unavail = worker.step(1)
+            assert res_unavail["outcome"] == "wait:emulator_unavailable"
+
+            st_fainted = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                overworld={"map_id": 342, "x": 111, "y": 862},
+                battle={"active": True, "opponent": {"species": "Starly", "hp": 0, "max_hp": 15}, "moves": []},
+            )
+            worker.ram.read_state = lambda: st_fainted  # type: ignore[assignment]
+            res_battle = worker.step(2)
+            assert res_battle["outcome"].startswith("battle_advance_text")
+
+            # 5. Fainted-battle stagnation triggers savestate rollback & cycles rings
+            ss_dir = Path(td) / "ss"
+            ss_dir.mkdir(parents=True, exist_ok=True)
+            (ss_dir / "ring_0.ml1").write_bytes(b"state0")
+            (ss_dir / "ring_1.ml1").write_bytes(b"state1")
+            worker._battle_turns = 46
+            worker._battle_stagnant_turns = 30
+            worker._last_rollback_turn = -1000
+            rb1 = worker.step(100)
+            assert rb1["outcome"].startswith("battle_rollback:"), f"Expected rollback, got {rb1}"
+
+            # 6. navigate_to rejects cross-map out-of-range coords immediately
+            st_map412 = PearlGameState(game_loaded=True, ui_state="overworld", overworld={"map_id": 412, "x": 6, "y": 10})
+            reader.read_state = lambda: st_map412  # type: ignore[assignment]
+            nav_oor = macros.navigate_to(105, 875, max_steps=10, turn_num=3)
+            assert nav_oor["arrived"] is False and nav_oor["reason"] == "target_out_of_map_range"
+
+            # 7. enter_warp confirms map change across cutscene_or_locked fade
+            states_seq = iter([
+                PearlGameState(game_loaded=True, ui_state="overworld", overworld={"map_id": 412, "x": 6, "y": 10}),
+                PearlGameState(game_loaded=True, ui_state="overworld", overworld={"map_id": 412, "x": 6, "y": 10}),
+                PearlGameState(game_loaded=True, ui_state="overworld", overworld={"map_id": 412, "x": 6, "y": 10}),
+                PearlGameState(game_loaded=True, ui_state="overworld", overworld={"map_id": 412, "x": 6, "y": 10}),
+                PearlGameState(game_loaded=True, ui_state="cutscene_or_locked", overworld={"map_id": 412, "x": 6, "y": 10}),
+                PearlGameState(game_loaded=True, ui_state="cutscene_or_locked", overworld={"map_id": 412, "x": 6, "y": 10}),
+                PearlGameState(game_loaded=True, ui_state="overworld", overworld={"map_id": 411, "x": 105, "y": 875, "map_name": "Twinleaf Town"}),
+            ])
+            reader.read_state = lambda: next(states_seq)  # type: ignore[assignment]
+            warp_res = macros.enter_warp(6, 10, max_steps=10, turn_num=4)
+            assert warp_res.get("warped") is True and warp_res.get("to_map") == 411, f"Expected warp to 411, got {warp_res}"
+
+            # 8. actionable_only filters generic platitudes while keeping concrete lessons
+            mem.add_reflection(50, "periodic_50", "Generic", ["Route planning is unreliable: adjust manually."])
+            mem.add_reflection(60, "periodic_50", "Concrete", ["Enter warp at (2,3) to reach Map 413."])
+            act_refs = mem.get_recent_reflections(limit=2, actionable_only=True)
+            assert len(act_refs) == 1 and "(2,3)" in act_refs[0]["lessons"][0]
+
+            # 9. add_knowledge rejects generic reflection platitudes
+            assert mem.add_knowledge("reflection", "Route planning is unreliable: adjust manually.", map_id=413) == 0
+            assert mem.add_knowledge("reflection", "Enter warp at (2,3) to reach Map 413.", map_id=413) > 0
+
+            # 10. FastExplorer caps RUN attempts at 3 per battle, then commits to FIGHT
+            st_active_battle = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                battle={
+                    "active": True,
+                    "opponent": {"species": "Starly", "hp": 12, "max_hp": 12},
+                    "moves": [{"name": "Scratch", "type": "Normal", "category": "Physical", "power": 40, "pp": 35, "multiplier": 1.0, "touch_x": 64, "touch_y": 64}],
+                },
+            )
+            worker.ram.read_state = lambda: st_active_battle  # type: ignore[assignment]
+            worker._battle_turns = 11
+            worker._run_attempts = 3
+            worker._battle_stagnant_turns = 0
+            res_commit_fight = worker._step_battle(st_active_battle, turn=200)
+            assert res_commit_fight.startswith("battle_move:Scratch"), f"Expected FIGHT after 3 RUNs, got {res_commit_fight}"
+
+            # 11. FastExplorer stops rolling back once consec_rollbacks_no_progress >= len(rings) (before cooldown)
+            worker._battle_turns = 46
+            worker._battle_stagnant_turns = 30
+            worker._last_rollback_turn = 250
+            worker._consec_rollbacks_no_progress = 2
+            worker._last_rollback_best_score = float(worker.watchdog.best_score)
+            no_rb = worker._step_battle(st_active_battle, turn=300)
+            assert not no_rb.startswith("battle_rollback:"), f"Expected rollback cap, got {no_rb}"
+
+            # 12. After extended stagnation cooldown (>=60 stagnant, >=160 turns since rollback), rollback unlocks again
+            worker._battle_turns = 100
+            worker._battle_stagnant_turns = 65
+            rb_unlock = worker._step_battle(st_active_battle, turn=420)
+            assert rb_unlock.startswith("battle_rollback:"), f"Expected rollback unlock after cooldown, got {rb_unlock}"
+
+            # 13. FastExplorer switches out fainted lead when another party member is alive
+            st_fainted_lead = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                party=[{"species": "Chimchar", "hp": 0, "max_hp": 20}, {"species": "Starly", "hp": 14, "max_hp": 14}],
+                battle={"active": True, "opponent": {"species": "Bidoof", "hp": 0, "max_hp": 15}, "moves": []},
+            )
+            worker._battle_last_opp_hp = 0
+            worker._battle_stagnant_turns = 5
+            res_switch = worker._step_battle(st_fainted_lead, turn=425)
+            assert res_switch.startswith("battle_switch_fainted"), f"Expected fainted switch, got {res_switch}"
+
+            # 14. build_turn_prompt handles recent_press_a in overworld without AttributeError
+            from play_agent import build_turn_prompt
+            for t_idx in range(1, 5):
+                mem.record_action(t_idx, "press_sequence", {"buttons": ["A"]}, '{"pressed":["A"]}')
+            st_ov = PearlGameState(game_loaded=True, ui_state="overworld", overworld={"map_id": 412, "x": 5, "y": 10})
+            tick_ov = wd.on_turn(5, st_ov)
+            prompt_ov = build_turn_prompt(turn=5, state=st_ov, tick=tick_ov, memory=mem)
+            assert "toggling a signpost" in prompt_ov
+
+            # 15. ActionMacros.navigate_to and enter_warp handle empty overworld without KeyError: 'x'
+            st_empty_ov = PearlGameState(game_loaded=True, ui_state="overworld", overworld={})
+            macros.ram.read_state = lambda: st_empty_ov  # type: ignore[assignment]
+            nav_empty = macros.navigate_to(5, 10)
+            assert nav_empty["reason"] == "overworld_coords_unavailable"
+            warp_empty = macros.enter_warp(5, 10)
+            assert warp_empty["reason"] == "overworld_coords_unavailable"
+
+            # 16. Generic platitudes without concrete coordinates/entities are rejected
+            assert mem.add_knowledge("reflection", "Strategic Movement: Don't just move in a single direction.", map_id=342) == 0
+            assert mem.add_knowledge("reflection", "Warp triggers are highly sensitive to positioning.", map_id=342) == 0
+
+            # 17. Stale in_battle RAM flag detection: moving in overworld breaks out of battle_advance_text
+            worker._reset_battle_state()
+            st_stale1 = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                overworld={"map_id": 342, "x": 120, "y": 852},
+                battle={"active": True, "opponent": None, "moves": []},
+            )
+            st_stale2 = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                overworld={"map_id": 342, "x": 120, "y": 853},
+                battle={"active": True, "opponent": None, "moves": []},
+            )
+            worker.ram.read_state = lambda: st_stale1  # type: ignore[assignment]
+            r_stale1 = worker.step(430)
+            assert r_stale1["outcome"].startswith("battle_advance_text")
+            worker.ram.read_state = lambda: st_stale2  # type: ignore[assignment]
+            r_stale2 = worker.step(431)
+            assert not r_stale2["outcome"].startswith("battle_advance_text"), f"Expected stale battle escape, got {r_stale2}"
+            assert worker._stale_battle_detected is True
+
+            # 18. Anti-ping-pong warp preference: avoid bouncing back to _last_warp_from_map and prefer larger map
+            mem.record_visited_tile(411, 105, 875, 1)
+            mem.record_visited_tile(411, 105, 876, 1)
+            mem.record_visited_tile(413, 3, 4, 1)
+            mem.record_visited_tile(412, 4, 5, 1)
+            worker._reset_battle_state()
+            worker._last_warp_from_map = 413
+            worker._last_warp_turn = 435
+            worker.watchdog.best_score = 99999.0
+            worker.watchdog.turns_since_progress = 10
+            chosen_warps: list[tuple[int, int]] = []
+            orig_enter_warp = worker.macros.enter_warp
+            def _capture_warp(wx: int, wy: int, max_steps: int = 16, turn_num: int = 0) -> dict[str, Any]:
+                chosen_warps.append((wx, wy))
+                return {"warped": True, "from_map": 412, "to_map": 411, "to_map_name": "Twinleaf Town"}
+            worker.macros.enter_warp = _capture_warp  # type: ignore[assignment]
+            st_412_warps = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 412, "x": 4, "y": 5, "map_name": "Rival's House 1F"},
+                map_events={"warps": [
+                    {"x": 2, "y": 3, "dest_map_id": 413, "dest_map_name": "Rival's House 2F"},
+                    {"x": 6, "y": 10, "dest_map_id": 411, "dest_map_name": "Twinleaf Town"},
+                ]},
+            )
+            worker.ram.read_state = lambda: st_412_warps  # type: ignore[assignment]
+            worker.step(440)
+            worker.macros.enter_warp = orig_enter_warp  # type: ignore[assignment]
+            assert chosen_warps == [(6, 10)], f"Expected exit warp (6,10) to Twinleaf Town, got {chosen_warps}"
+
+            # 19. _record_overworld_warps requires 2 stable turns and rejects cross-map >80 distance coords
+            from play_agent import _record_overworld_warps
+            st_bad_warp = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 415, "x": 5, "y": 8, "map_name": "Player's House 2F"},
+                map_events={"warps": [
+                    {"x": 116, "y": 885, "dest_map_id": 414, "dest_map_name": "Player's House 1F"},
+                    {"x": 8, "y": 4, "dest_map_id": 414, "dest_map_name": "Player's House 1F"},
+                ]},
+            )
+            _record_overworld_warps(st_bad_warp, mem)  # 1st turn: stabilizes map_id
+            _record_overworld_warps(st_bad_warp, mem)  # 2nd turn: records only valid (8,4)
+            w_facts = [r["fact"] for r in mem.conn.execute("SELECT fact FROM knowledge WHERE map_id = 415 AND topic = 'warp'").fetchall()]
+            assert any("(8,4)" in f for f in w_facts) and not any("(116,885)" in f for f in w_facts), f"Unexpected warps: {w_facts}"
+
+            # 20. talk_npc tool dispatch & out-of-range goal coord hint in build_turn_prompt
+            st_npc_ov = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 415, "x": 4, "y": 6, "map_name": "Player's House 2F"},
+                map_events={"npcs": [{"id": 0, "x": 4, "y": 5}]},
+            )
+            macros.ram.read_state = lambda: st_npc_ov  # type: ignore[assignment]
+            npc_res = dispatch_agent_tool("talk_npc", {"npc_id": 0}, macros=macros, library=lib, memory=mem, state=st_npc_ov, turn_num=10)
+            assert npc_res.get("talked") is True and npc_res.get("facing") == "Up", f"Unexpected talk_npc: {npc_res}"
+
+            mem.update_goal(current_goal="Explore Twinleaf Town", sub_goal="Check (119,878)")
+            tick_mismatch = wd.on_turn(450, st_npc_ov)
+            tick_mismatch.stuck_alert = None
+            prompt_mismatch = build_turn_prompt(turn=450, state=st_npc_ov, tick=tick_mismatch, memory=mem)
+            assert "coordinates from another map" in prompt_mismatch
+
+            # 21. Poisoned warp-offset goal in scratchpad self-heals on build_turn_prompt
+            mem.update_goal(
+                current_goal="Establish a consistent warp route",
+                sub_goal="Refine the warp offset for 30 consecutive steps near (119,878)",
+            )
+            build_turn_prompt(turn=450, state=st_npc_ov, tick=tick_mismatch, memory=mem)
+            assert "Advance Pokémon Pearl story" in mem.get_scratchpad()["current_goal"]
+
+            # 22. Stale battle detection self-recovers if overworld navigation is actually locked in battle
+            worker._reset_battle_state()
+            worker._stale_battle_detected = True
+            worker.ram.read_state = lambda: st_stale2  # type: ignore[assignment]
+            r_recover = worker.step(451)
+            assert worker._stale_battle_detected is False, "Expected stale_battle flag to reset on cannot_navigate_in_state:battle"
+            assert r_recover["outcome"].startswith("battle_advance_text"), f"Expected battle fallback, got {r_recover}"
+
+            # 23. Twinleaf Town (Map 411) hints north exit to Route 201 when all house warps are visited, and recent actions omit raw JSON
+            mem.record_action(452, "enter_warp", {"x": 6, "y": 10}, '{"warped":true,"from_map":412,"to_map":411}')
+            mem.record_visited_tile(412, 6, 10, 1)
+            st_411_visited = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 411, "x": 111, "y": 870, "map_name": "Twinleaf Town"},
+                map_events={"warps": [{"x": 105, "y": 875, "dest_map_id": 412, "dest_map_name": "Rival's House 1F"}]},
+            )
+            tick_411 = wd.on_turn(453, st_411_visited)
+            tick_411.turns_since_progress = 8
+            tick_411.stuck_alert = None
+            prompt_411 = build_turn_prompt(turn=453, state=st_411_visited, tick=tick_411, memory=mem)
+            assert "Route 201" in prompt_411
+            assert '{"warped":true' not in prompt_411 and "warped:412->411" in prompt_411
+
+            # 24. Alternating opp_hp None <-> 0 does not reset _battle_stagnant_turns
+            worker._reset_battle_state()
+            st_opp_none = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                battle={"active": True, "opponent": None, "moves": []},
+            )
+            st_opp_zero = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                battle={"active": True, "opponent": {"species": "Bidoof", "hp": 0, "max_hp": 15}, "moves": []},
+            )
+            worker._step_battle(st_opp_none, turn=500)
+            worker._step_battle(st_opp_zero, turn=501)
+            worker._step_battle(st_opp_none, turn=502)
+            assert worker._battle_stagnant_turns == 3, f"Expected stagnant=3 across None/0 flicker, got {worker._battle_stagnant_turns}"
+
+            # 25. _find_nearest_frontier respects avoid set (skips visited warp tiles)
+            from fast_explorer import _find_nearest_frontier
+            frontier_avoid = _find_nearest_frontier(
+                (105, 875),
+                visited={(105, 875), (104, 875), (106, 875), (105, 876)},
+                blocked=set(),
+                max_radius=5,
+                avoid={(105, 874)},
+            )
+            assert frontier_avoid != (105, 874), f"Expected frontier to avoid warp tile (105,874), got {frontier_avoid}"
+
+            # 26. get_relevant_knowledge filters out legacy poisoned reflection rows and _is_poisoned_goal catches NPC#2/(105,875)
+            mem.conn.execute(
+                "INSERT INTO knowledge (topic, fact, map_id, source, created_at, updated_at) VALUES ('reflection', 'Utilizing the Pokémon Center as a staging point.', 342, 'reflection', '2026-01-01', '2026-01-01')"
+            )
+            mem.conn.commit()
+            rel_342 = mem.get_relevant_knowledge(map_id=342, limit=8)
+            assert not any("Pokémon Center" in r["fact"] for r in rel_342), f"Poisoned reflection leaked: {rel_342}"
+            from play_agent import _is_poisoned_goal
+            assert _is_poisoned_goal("Reach Sandgem Town", "Locate and interact with NPC#2 at (105,875)")
+            assert not _is_poisoned_goal("Reach Sandgem Town", "Heal at Pokémon Center")
+
+            # 27. ActionMacros.explore_direction sidesteps blocked tiles
+            from action_macros import ActionMacros
+            mock_exp = FakeMCPClient()
+            prof_exp = PearlMemoryProfile()
+            base_exp = 0x02200000
+            mock_exp.write_u32(prof_exp.base_ptr_addr, base_exp)
+            mock_exp.write_u16(base_exp + prof_exp.map_id_offset, 342)
+            mock_exp.write_s16(base_exp + prof_exp.x_offset, 10)
+            mock_exp.write_s16(base_exp + prof_exp.y_offset, 10)
+
+            def _sim_exp(args: dict[str, Any]) -> None:
+                btns = args.get("buttons", [])
+                cx = struct.unpack("<h", mock_exp.ram[base_exp - 0x02000000 + prof_exp.x_offset : base_exp - 0x02000000 + prof_exp.x_offset + 2])[0]
+                cy = struct.unpack("<h", mock_exp.ram[base_exp - 0x02000000 + prof_exp.y_offset : base_exp - 0x02000000 + prof_exp.y_offset + 2])[0]
+                dx, dy = 0, 0
+                if "Right" in btns:
+                    dx = 1
+                elif "Left" in btns:
+                    dx = -1
+                elif "Up" in btns:
+                    dy = -1
+                elif "Down" in btns:
+                    dy = 1
+                if (cx + dx, cy + dy) != (11, 10):
+                    mock_exp.write_s16(base_exp + prof_exp.x_offset, cx + dx)
+                    mock_exp.write_s16(base_exp + prof_exp.y_offset, cy + dy)
+
+            mock_exp.on_inject = _sim_exp
+            ram_exp = PokemonPearlRAMReader(mock_exp, library=GameLibrary(), profile=prof_exp)
+            macros_exp = ActionMacros(mock_exp, ram_exp, mem, frame_sleep=0.0)
+            exp_res = macros_exp.explore_direction("Right", max_steps=6, run=True, turn_num=1)
+            assert exp_res["end_pos"][1] >= 11, f"Expected explore_direction to pass x=11 obstacle, got {exp_res}"
+
+            # 28. ProgressWatchdog saves best_checkpoint.ml1 + best_checkpoint.json on new map milestone
+            from watchdog import ProgressWatchdog
+            wdir = Path(td) / "worker_0" / "savestates"
+            wd = ProgressWatchdog(mock_exp, mem, savestate_dir=wdir, savestate_interval_sec=0)
+            st_chk = ram_exp.read_state()
+            chk_path = wd._maybe_save_best_checkpoint(st_chk, 250.0)
+            assert chk_path is not None and Path(chk_path).is_file()
+            assert (Path(td) / "best_checkpoint.json").is_file()
+        finally:
+            mem.close()
+    print("[PASS] Anti-stagnation fixes (tool parsing, reflection cap, warp/move guards, battle/unavail)")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -566,6 +936,7 @@ def main() -> int:
     test_action_macros()
     test_watchdog_and_agent_loop()
     test_multi_worker_fast_explorer_and_visualizer()
+    test_anti_stagnation_fixes()
     return 0
 
 

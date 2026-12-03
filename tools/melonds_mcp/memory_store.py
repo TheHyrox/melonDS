@@ -13,11 +13,58 @@ Stores:
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+
+def _is_generic_platitude(lesson: str) -> bool:
+    """Return True if a reflection lesson is a vague platitude without concrete coords/actions."""
+    low = lesson.lower()
+    platitudes = (
+        "route planning is unreliable",
+        "warp triggers are highly inconsistent",
+        "warp triggers are highly sensitive",
+        "warp triggering requires precise positioning",
+        "warp trigger frequency",
+        "visual confirmation is crucial",
+        "assessing the environment is crucial",
+        "detailed environment analysis is crucial",
+        "persistence doesn't always translate",
+        "persistent movement isn't always effective",
+        "persistent movement commands require",
+        "persistent blocking obstacles necessitate",
+        "persistent failure with a single movement",
+        "simple movement commands",
+        "fine-tune navigation parameters",
+        "the goal update process",
+        "prioritize landmark recognition",
+        "initial navigation is proving difficult",
+        "explore npc interactions",
+        "the game's navigation logic prioritizes",
+        "strategic movement: don't just move",
+        "utilizing the pokémon center",
+        "movement commands can fail due to",
+    )
+    if any(p in low for p in platitudes):
+        return True
+    # Reject vague navigation/warp/movement advice that lacks any concrete coordinate, map, NPC, or tool anchor.
+    vague_nav_terms = (
+        "navigation", "movement", "route", "warp", "obstacle", "environment",
+        "visual", "landmark", "persistence", "persistent", "strategic", "parameter",
+    )
+    has_concrete_anchor = bool(
+        re.search(r"\(\s*\d+\s*,\s*\d+\s*\)", lesson)
+        or re.search(r"\bmap\s*#?\d+\b", low)
+        or re.search(r"\bnpc\s*#\d+\b", low)
+        or re.search(r"\b(?:enter_warp|navigate_to|tap_screen|press_sequence)\s*\(", low)
+    )
+    if any(t in low for t in vague_nav_terms) and not has_concrete_anchor:
+        return True
+    return False
 
 
 def _utc_now() -> str:
@@ -205,6 +252,8 @@ class MemoryStore:
         fact_clean = fact.strip()
         if not fact_clean:
             raise ValueError("Knowledge fact cannot be empty")
+        if topic_clean.lower() == "reflection" and _is_generic_platitude(fact_clean):
+            return 0
         now = _utc_now()
         existing = self.conn.execute(
             "SELECT id FROM knowledge WHERE LOWER(topic) = LOWER(?) AND LOWER(fact) = LOWER(?)",
@@ -225,6 +274,33 @@ class MemoryStore:
             """,
             (topic_clean, fact_clean, map_id, source, now, now),
         )
+        # Cap reflection entries per map_id to the 3 most recent so generic lessons don't crowd out warp/story facts.
+        if topic_clean.lower() == "reflection":
+            if map_id is not None:
+                self.conn.execute(
+                    """
+                    DELETE FROM knowledge
+                    WHERE LOWER(topic) = 'reflection' AND map_id = ?
+                      AND id NOT IN (
+                          SELECT id FROM knowledge
+                          WHERE LOWER(topic) = 'reflection' AND map_id = ?
+                          ORDER BY id DESC LIMIT 3
+                      )
+                    """,
+                    (map_id, map_id),
+                )
+            else:
+                self.conn.execute(
+                    """
+                    DELETE FROM knowledge
+                    WHERE LOWER(topic) = 'reflection' AND map_id IS NULL
+                      AND id NOT IN (
+                          SELECT id FROM knowledge
+                          WHERE LOWER(topic) = 'reflection' AND map_id IS NULL
+                          ORDER BY id DESC LIMIT 3
+                      )
+                    """
+                )
         self.conn.commit()
         return int(cur.lastrowid)
 
@@ -259,6 +335,7 @@ class MemoryStore:
         return [item[1] for item in scored[:limit]]
 
     def get_relevant_knowledge(self, map_id: int | None = None, limit: int = 8) -> list[dict[str, Any]]:
+        fetch_limit = max(limit * 3, limit + 10)
         if map_id is not None:
             rows = self.conn.execute(
                 """
@@ -270,7 +347,7 @@ class MemoryStore:
                     id DESC
                 LIMIT ?
                 """,
-                (map_id, limit),
+                (map_id, fetch_limit),
             ).fetchall()
         else:
             rows = self.conn.execute(
@@ -280,9 +357,17 @@ class MemoryStore:
                 ORDER BY CASE WHEN topic IN ('warp', 'story', 'battle') THEN 0 ELSE 1 END, id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (fetch_limit,),
             ).fetchall()
-        return [dict(r) for r in rows]
+        out = []
+        for r in rows:
+            d = dict(r)
+            if str(d.get("topic", "")).lower() == "reflection" and _is_generic_platitude(str(d.get("fact", ""))):
+                continue
+            out.append(d)
+            if len(out) >= limit:
+                break
+        return out
 
     # --- Episodic Reflections ---
 
@@ -298,21 +383,29 @@ class MemoryStore:
         self.conn.commit()
         return int(cur.lastrowid)
 
-    def get_recent_reflections(self, limit: int = 3) -> list[dict[str, Any]]:
+    def get_recent_reflections(self, limit: int = 3, actionable_only: bool = False) -> list[dict[str, Any]]:
+        fetch_limit = limit * 5 if actionable_only else limit
         rows = self.conn.execute(
             "SELECT id, turn, trigger, summary, lessons_json, created_at FROM reflections ORDER BY id DESC LIMIT ?",
-            (limit,),
+            (fetch_limit,),
         ).fetchall()
         out = []
         for r in rows:
+            lessons = json.loads(r["lessons_json"])
+            if actionable_only:
+                lessons = [l for l in lessons if not _is_generic_platitude(l)]
+                if not lessons:
+                    continue
             out.append({
                 "id": r["id"],
                 "turn": r["turn"],
                 "trigger": r["trigger"],
                 "summary": r["summary"],
-                "lessons": json.loads(r["lessons_json"]),
+                "lessons": lessons,
                 "created_at": r["created_at"],
             })
+            if len(out) >= limit:
+                break
         return out
 
     # --- Spatial & Turn Trajectory Tracking ---

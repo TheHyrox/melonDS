@@ -6,6 +6,9 @@ and episodic reflection trigger for the autonomous Pokémon Pearl agent.
 
 from __future__ import annotations
 
+import json
+import os
+import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +56,11 @@ class ProgressWatchdog:
         self.same_pos_streak: int = 0
         self.ring_idx: int = 0
         self.last_savestate_time: float = 0.0
+        self._checkpoint_dir = (
+            self.savestate_dir.parents[1]
+            if self.savestate_dir.parent.name.startswith("worker_")
+            else self.savestate_dir
+        )
 
         self._prev_in_battle: bool = False
         self._prev_map_id: int | None = None
@@ -63,6 +71,18 @@ class ProgressWatchdog:
         self._battle_damage_reward: float = 0.0
         self._battles_cleared: int = 0
         self._blackout_reported: bool = False
+
+    def on_rollback(self) -> None:
+        """Reset transient battle/streak state after a savestate rollback so score doesn't inflate."""
+        self.repeat_tile_streak = 0
+        self.stuck_action_streak = 0
+        self.same_pos_streak = 0
+        self._prev_in_battle = False
+        self._prev_opp_hp = None
+        self._prev_state_sig = None
+        self._battle_damage_reward = 0.0
+        self._battles_cleared = 0
+        self.turns_since_progress = 0
 
     def current_loop_penalty(self) -> float:
         effective_streak = max(self.repeat_tile_streak, self.stuck_action_streak, self.same_pos_streak)
@@ -116,6 +136,64 @@ class ProgressWatchdog:
         except Exception:
             pass
         return None
+
+    def _maybe_save_best_checkpoint(self, state: Any, score: float) -> str | None:
+        """Persist a shared best_checkpoint.ml1 when a worker reaches a new map, badge, or +100 score."""
+        ov = getattr(state, "overworld", {}) or {}
+        cur_map = ov.get("map_id")
+        badges_count = len(ov.get("badges", []))
+        checkpoint_path = self._checkpoint_dir / "best_checkpoint.ml1"
+        meta_path = self._checkpoint_dir / "best_checkpoint.json"
+
+        persisted_score = -1.0
+        persisted_badges = -1
+        persisted_maps: list[int] = []
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                persisted_score = float(meta.get("best_score", -1.0))
+                persisted_badges = int(meta.get("badges", -1))
+                persisted_maps = [int(m) for m in meta.get("maps", [])]
+            except Exception:
+                pass
+
+        new_map_reached = cur_map is not None and int(cur_map) not in persisted_maps
+        should_save = (
+            not checkpoint_path.is_file()
+            or badges_count > persisted_badges
+            or new_map_reached
+            or score >= persisted_score + 100.0
+        )
+        if not should_save:
+            return None
+
+        local_tmp = self.savestate_dir / "best_local.ml1"
+        try:
+            res = self.mcp.call_tool("save_state", {"path": str(local_tmp)})
+            if res.get("isError") or not local_tmp.is_file():
+                return None
+            pid = os.getpid()
+            tmp_mln = self._checkpoint_dir / f".best_checkpoint_{pid}.tmp"
+            shutil.copy2(local_tmp, tmp_mln)
+            os.replace(tmp_mln, checkpoint_path)
+
+            all_maps = sorted(set(persisted_maps) | ({int(cur_map)} if cur_map is not None else set()))
+            new_meta = {
+                "best_score": round(max(score, persisted_score), 2),
+                "badges": max(badges_count, persisted_badges),
+                "map_id": cur_map,
+                "x": ov.get("x"),
+                "y": ov.get("y"),
+                "maps": all_maps,
+                "worker_id": getattr(self.memory, "worker_id", "unknown"),
+                "updated_at": time.time(),
+            }
+            tmp_meta = self._checkpoint_dir / f".best_checkpoint_{pid}.json.tmp"
+            tmp_meta.write_text(json.dumps(new_meta, indent=2), encoding="utf-8")
+            os.replace(tmp_meta, meta_path)
+            return str(checkpoint_path)
+        except Exception:
+            return None
 
     def _detect_reflection_trigger(self, turn: int, state: Any) -> str | None:
         party = getattr(state, "party", []) or []
@@ -220,8 +298,11 @@ class ProgressWatchdog:
         else:
             self.turns_since_progress += 1
 
-        # Only snapshot ring savestates in clean overworld (or first snapshot) so battle/blackout loops don't overwrite them.
-        savestate_path = self._maybe_save_ring_state(ts) if (ui_state == "overworld" or self.last_savestate_time == 0.0) else None
+        # Only snapshot ring savestates in clean, movable overworld so battle/blackout loops don't overwrite them.
+        can_snapshot = ui_state == "overworld" and getattr(state, "can_move", True)
+        savestate_path = self._maybe_save_ring_state(ts) if can_snapshot else None
+        if can_snapshot and delta > 0:
+            self._maybe_save_best_checkpoint(state, score)
         stuck_alert: str | None = None
         if ui_state == "battle" and self.stuck_action_streak >= 10:
             stuck_alert = (

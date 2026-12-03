@@ -40,13 +40,15 @@ def _find_nearest_frontier(
     visited: set[tuple[int, int]],
     blocked: set[tuple[int, int]],
     max_radius: int = 18,
+    avoid: set[tuple[int, int]] | None = None,
 ) -> tuple[int, int] | None:
     """BFS for the closest unvisited, non-blocked tile."""
+    avoid_set = avoid or set()
     q: deque[tuple[int, int]] = deque([start])
     seen = {start}
     while q:
         cx, cy = q.popleft()
-        if (cx, cy) != start and (cx, cy) not in visited and (cx, cy) not in blocked:
+        if (cx, cy) != start and (cx, cy) not in visited and (cx, cy) not in blocked and (cx, cy) not in avoid_set:
             return (cx, cy)
         for dx, dy in VALID_DIRECTIONS.values():
             nx, ny = cx + dx, cy + dy
@@ -84,12 +86,22 @@ class FastExplorerWorker:
         self._failed_warps_until: dict[tuple[int, int, int], int] = {}
         self._npc_cooldown_until: dict[tuple[int, int], int] = {}
         self._prev_stable_map_id: int | None = None
+        self._last_warp_from_map: int | None = None
+        self._last_warp_turn: int = -1000
         self._battle_turns: int = 0
         self._battle_stagnant_turns: int = 0
         self._battle_last_opp_hp: int | None = None
+        self._battle_overworld_pos: tuple[int, int, int] | None = None
+        self._stale_battle_detected: bool = False
+        self._run_attempts: int = 0
+        self._last_rollback_turn: int = -1000
+        self._rollback_count: int = 0
+        self._consec_rollbacks_no_progress: int = 0
+        self._last_rollback_best_score: float = -1.0
+        self._post_rollback_roam_turns: int = 0
 
     def _record_map_discoveries(self, state: PearlGameState) -> None:
-        if not state.game_loaded:
+        if not state.game_loaded or state.ui_state != "overworld" or "map_id" not in state.overworld:
             self._prev_stable_map_id = None
             return
         map_id = int(state.overworld["map_id"])
@@ -97,47 +109,141 @@ class FastExplorerWorker:
             # Wait 1 turn after a map transition so map_events finishes loading in RAM.
             self._prev_stable_map_id = map_id
             return
+        px = state.overworld.get("x")
+        py = state.overworld.get("y")
         map_name = state.overworld.get("map_name", f"Map#{map_id}")
         for w in state.map_events.get("warps") or []:
             dest_id = int(w["dest_map_id"])
             if dest_id == map_id:
                 continue
-            key = (map_id, int(w["x"]), int(w["y"]), dest_id)
+            wx, wy = int(w["x"]), int(w["y"])
+            if px is not None and py is not None and (abs(wx - int(px)) + abs(wy - int(py)) > 80):
+                # Reject stale map_events coordinates left over from a previous map.
+                continue
+            key = (map_id, wx, wy, dest_id)
             if key not in self._recorded_warps:
                 self._recorded_warps.add(key)
                 self.memory.add_knowledge(
                     topic="warp",
-                    fact=f"In {map_name} (Map {map_id}), warp at ({w['x']},{w['y']}) leads to {w['dest_map_name']} (Map {dest_id}).",
+                    fact=f"In {map_name} (Map {map_id}), warp at ({wx},{wy}) leads to {w['dest_map_name']} (Map {dest_id}).",
                     map_id=map_id,
                     source=f"worker:{self.memory.worker_id}",
                 )
 
-    def _step_battle(self, state: PearlGameState) -> str:
+    def _step_battle(self, state: PearlGameState, turn: int = 0) -> str:
         self._battle_turns += 1
         opp = (state.battle or {}).get("opponent")
         opp_hp = int(opp["hp"]) if (opp and "hp" in opp) else None
-        if opp_hp is not None and opp_hp == self._battle_last_opp_hp:
+        # Treat None and 0 uniformly as "no active opponent HP" so flickering between None and 0 never resets stagnation.
+        if opp_hp is None or opp_hp == 0:
             self._battle_stagnant_turns += 1
-        elif opp_hp is None:
+        elif opp_hp == self._battle_last_opp_hp:
             self._battle_stagnant_turns += 1
         else:
             self._battle_stagnant_turns = 0
         self._battle_last_opp_hp = opp_hp
 
-        if self._battle_turns > 45 and self._battle_stagnant_turns >= 30:
+        # Guard against infinite savestate-rollback loops: roll back before any early return
+        # (including opp_hp is None/0, so post-battle move-learn/victory loops also recover).
+        if (
+            self._battle_turns > 45
+            and self._battle_stagnant_turns >= 30
+            and (turn - self._last_rollback_turn) >= 80
+        ):
             sdir = getattr(self.watchdog, "savestate_dir", None)
             if sdir and Path(sdir).is_dir():
                 rings = sorted(Path(sdir).glob("ring_*.ml1"), key=lambda p: p.stat().st_mtime, reverse=True)
-                for ring_path in rings:
+                cur_best = float(getattr(self.watchdog, "best_score", 0.0))
+                if cur_best > self._last_rollback_best_score:
+                    self._consec_rollbacks_no_progress = 0
+                # Never permanently disable rollback: after a longer stagnation cooldown, reset and retry rings.
+                if rings and self._consec_rollbacks_no_progress >= len(rings):
+                    if self._battle_stagnant_turns >= 60 and (turn - self._last_rollback_turn) >= 160:
+                        self._consec_rollbacks_no_progress = 0
+                if rings and self._consec_rollbacks_no_progress < len(rings):
+                    # Cycle older rings on repeated rollbacks so we don't reload the same trap savestate.
+                    start_idx = self._rollback_count % len(rings)
+                    ordered_rings = rings[start_idx:] + rings[:start_idx]
+                    for ring_path in ordered_rings:
+                        try:
+                            res = self.mcp.call_tool("load_state", {"path": str(ring_path)})
+                            if not res.get("isError"):
+                                self._battle_turns = 0
+                                self._battle_stagnant_turns = 0
+                                self._battle_last_opp_hp = None
+                                self._run_attempts = 0
+                                self._last_rollback_turn = turn
+                                self._rollback_count += 1
+                                self._consec_rollbacks_no_progress += 1
+                                self._last_rollback_best_score = cur_best
+                                self._post_rollback_roam_turns = 15
+                                if hasattr(self.watchdog, "on_rollback"):
+                                    self.watchdog.on_rollback()
+                                return f"battle_rollback:{ring_path.name}"
+                        except Exception:
+                            continue
+
+        # If opponent is already fainted or battle is in intro/victory dialogue, advance text instead of tapping FIGHT/RUN.
+        if opp_hp is None or opp_hp == 0:
+            if state.game_loaded and "map_id" in state.overworld and "x" in state.overworld and "y" in state.overworld:
+                cur_pos = (int(state.overworld["map_id"]), int(state.overworld["x"]), int(state.overworld["y"]))
+                if self._battle_overworld_pos is None:
+                    self._battle_overworld_pos = cur_pos
+                elif cur_pos != self._battle_overworld_pos and self._battle_turns >= 2:
+                    # Overworld coordinates moved while ui_state stayed "battle" -> stale in_battle RAM flag.
+                    self._stale_battle_detected = True
+                    return "stale_battle_overworld"
+            party = getattr(state, "party", None) or []
+            if (
+                self._battle_stagnant_turns >= 4
+                and len(party) > 1
+                and int(party[0].get("hp", 1)) == 0
+                and any(int(p.get("hp", 0)) > 0 for p in party[1:])
+            ):
+                # Lead fainted on forced switch screen: tap second/third party slot or press Down + A.
+                slot_coords = [(192, 56), (64, 104), (192, 104), (64, 152), (192, 152)]
+                alive_idx = next((i for i, p in enumerate(party[1:]) if int(p.get("hp", 0)) > 0), 0)
+                tx, ty = slot_coords[min(alive_idx, len(slot_coords) - 1)]
+                self.macros.tap_screen(tx, ty, hold_frames=6)
+                self.macros._sleep_frames(10)
+                self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+                return f"battle_switch_fainted(t={self._battle_turns})"
+            if self._battle_stagnant_turns >= 12 and (self._battle_stagnant_turns % 6) == 0:
+                # Probe whether the emulator is actually in the overworld with a stale in_battle RAM flag.
+                if state.game_loaded and "map_id" in state.overworld and "x" in state.overworld and "y" in state.overworld:
                     try:
-                        res = self.mcp.call_tool("load_state", {"path": str(ring_path)})
-                        if not res.get("isError"):
-                            self._battle_turns = 0
-                            self._battle_stagnant_turns = 0
-                            self._battle_last_opp_hp = None
-                            return f"battle_rollback:{ring_path.name}"
+                        self.mcp.call_tool("inject_input", {"buttons": ["Down"], "mode": "press", "frames": 16})
+                        self.macros._sleep_frames(20)
+                        probed = self.ram.read_state()
+                        if probed.game_loaded and "map_id" in probed.overworld:
+                            probed_pos = (int(probed.overworld["map_id"]), int(probed.overworld["x"]), int(probed.overworld["y"]))
+                            cur_pos = (int(state.overworld["map_id"]), int(state.overworld["x"]), int(state.overworld["y"]))
+                            if probed_pos != cur_pos:
+                                self._stale_battle_detected = True
+                                return "stale_battle_overworld"
                     except Exception:
-                        continue
+                        pass
+            if self._battle_stagnant_turns >= 10:
+                # Cycle recovery inputs for move-learn Yes/No prompts or stuck sub-menus.
+                phase = (self._battle_turns // 3) % 4
+                if phase == 0:
+                    self.macros.tap_screen(236, 172, hold_frames=6)
+                    self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+                elif phase == 1:
+                    self.macros.press_sequence(["Down", "A", "A"], hold_frames=4, delay_frames=6)
+                elif phase == 2:
+                    self.macros.press_sequence(["Up", "A", "A"], hold_frames=4, delay_frames=6)
+                else:
+                    self.macros.press_sequence(["B", "B", "A"], hold_frames=4, delay_frames=6)
+            elif self._battle_stagnant_turns >= 6 and (self._battle_turns % 4) == 0:
+                # Break out of move-learn Yes/No or sub-menu loops instead of repeating the same A/A/B cadence.
+                self.macros.tap_screen(236, 172, hold_frames=6)
+                self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+            elif self._battle_stagnant_turns >= 3:
+                self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+            else:
+                self.macros.press_sequence(["A", "A", "B"], hold_frames=4, delay_frames=6)
+            return f"battle_advance_text(t={self._battle_turns})"
 
         bmoves = (state.battle or {}).get("moves") or []
         best_mv = None
@@ -154,7 +260,16 @@ class FastExplorerWorker:
                 best_score = score
                 best_mv = mv
 
-        if self._battle_turns > 10 or best_mv is None:
+        party = getattr(state, "party", None) or []
+        low_hp = bool(
+            party
+            and int(party[0].get("max_hp", 0)) > 0
+            and int(party[0].get("hp", 0)) * 10 < int(party[0].get("max_hp", 1)) * 4
+        )
+        run_turn_threshold = 4 if low_hp else 10
+
+        # Only try RUN up to 3 times per battle; if it fails (trainer/story battle), commit to FIGHT.
+        if (self._battle_turns > run_turn_threshold and self._run_attempts < 3) or best_mv is None:
             # Back out of any sub-screen (e.g. Party/Bag/Switch) before attempting RUN or FIGHT.
             if (self._battle_turns % 4) == 1:
                 self.macros.tap_screen(236, 172, hold_frames=6)
@@ -162,20 +277,25 @@ class FastExplorerWorker:
                 self.macros.press_sequence(["B", "B"], hold_frames=4, delay_frames=6)
                 self.macros._sleep_frames(15)
 
-            # If RUN has failed repeatedly (e.g., trainer battle or un-escapable state) and we have an attack move, fight instead.
-            if self._battle_turns > 15 and best_mv is not None and (self._battle_turns % 3) == 0:
-                self.macros.tap_screen(128, 96, hold_frames=6)
-                self.macros._sleep_frames(25)
-                self.macros.tap_screen(int(best_mv["touch_x"]), int(best_mv["touch_y"]), hold_frames=6)
-                self.macros._sleep_frames(15)
-                self.macros.press_sequence(["A"], hold_frames=4, delay_frames=4)
-                return f"battle_recover_move:{best_mv['name']}(t={self._battle_turns})"
+            if best_mv is None:
+                # Zero PP or no damaging moves: mash A to use Struggle or advance text.
+                self.macros.press_sequence(["A", "A", "A"], hold_frames=4, delay_frames=6)
+                return f"battle_struggle_or_advance(t={self._battle_turns})"
 
-            # Escape prolonged or zero-PP wild battles via RUN (210, 160)
+            # Escape prolonged wild battles via RUN (210, 160), capped at 3 attempts per battle.
+            self._run_attempts += 1
             self.macros.tap_screen(210, 160, hold_frames=6)
             self.macros._sleep_frames(20)
-            self.macros.press_sequence(["A"], hold_frames=4, delay_frames=4)
-            return f"battle_run(t={self._battle_turns})"
+            self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+            return f"battle_run(t={self._battle_turns},attempt={self._run_attempts})"
+
+        if self._battle_stagnant_turns >= 4:
+            # Clear any dialogue box or sub-menu (Bag/Party/Move-target) before attacking.
+            if self._battle_stagnant_turns % 2 == 1:
+                self.macros.tap_screen(236, 172, hold_frames=6)
+                self.macros._sleep_frames(12)
+            self.macros.press_sequence(["B", "B", "A", "A"], hold_frames=4, delay_frames=6)
+            self.macros._sleep_frames(12)
 
         if opp and float(best_mv.get("multiplier", 1.0)) != 1.0:
             key = (best_mv["type"], opp["species"])
@@ -192,7 +312,7 @@ class FastExplorerWorker:
         self.macros._sleep_frames(25)
         self.macros.tap_screen(int(best_mv["touch_x"]), int(best_mv["touch_y"]), hold_frames=6)
         self.macros._sleep_frames(15)
-        self.macros.press_sequence(["A"], hold_frames=4, delay_frames=4)
+        self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
         return f"battle_move:{best_mv['name']}({best_mv.get('effectiveness', '1x')})"
 
     def _try_talk_to_npc(
@@ -246,6 +366,102 @@ class FastExplorerWorker:
             return True, f"talk_npc(#{nid}@{nx},{ny})"
         return False, ""
 
+    def _reset_battle_state(self) -> None:
+        self._battle_turns = 0
+        self._battle_stagnant_turns = 0
+        self._battle_last_opp_hp = None
+        self._battle_overworld_pos = None
+        self._stale_battle_detected = False
+        self._run_attempts = 0
+
+    def _step_overworld(self, state: PearlGameState, turn: int, tick: Any) -> tuple[str, str]:
+        map_id = int(state.overworld["map_id"])
+        px = int(state.overworld["x"])
+        py = int(state.overworld["y"])
+        visited = self.memory.get_visited_tiles(map_id)
+        visited_maps = self.memory.get_visited_maps()
+        blocked = self.memory.get_blocked_tiles(map_id)
+        warps = state.map_events.get("warps") or []
+
+        warp_target: tuple[int, int] | None = None
+        # 1. Highest priority: enter any warp leading to an unvisited map (unless on cooldown)!
+        for w in warps:
+            wpos = (int(w["x"]), int(w["y"]))
+            cooldown = self._failed_warps_until.get((map_id, wpos[0], wpos[1]), 0)
+            if int(w["dest_map_id"]) not in visited_maps and wpos not in blocked and turn >= cooldown:
+                warp_target = wpos
+                break
+
+        # 2. Anti-loop escape: only warp out if inside a small/indoor room (< 100 visited tiles)
+        #    and avoid immediately bouncing back to the map we just came from.
+        if warp_target is None and tick.turns_since_progress >= 8 and warps and len(visited) < 100:
+            candidates = [
+                w
+                for w in warps
+                if (int(w["x"]), int(w["y"])) not in blocked
+                and turn >= self._failed_warps_until.get((map_id, int(w["x"]), int(w["y"])), 0)
+            ]
+            if candidates:
+                recent_back = (turn - self._last_warp_turn) < 20 and self._last_warp_from_map is not None
+                non_back = [w for w in candidates if not (recent_back and int(w["dest_map_id"]) == self._last_warp_from_map)]
+                pool = non_back or candidates
+                # Prefer warps leading to larger/outdoor maps (e.g. Twinleaf Town) over dead-end rooms.
+                pool.sort(key=lambda w: len(self.memory.get_visited_tiles(int(w["dest_map_id"]))), reverse=True)
+                chosen = pool[0]
+                warp_target = (int(chosen["x"]), int(chosen["y"]))
+
+        executed = False
+        action_name = "move_steps"
+        outcome = ""
+        if warp_target is not None:
+            res = self.macros.enter_warp(warp_target[0], warp_target[1], max_steps=16, turn_num=turn)
+            action_name = "enter_warp"
+            outcome = f"warp({warp_target[0]},{warp_target[1]})->{res.get('to_map_name') or res.get('reason')}"
+            if res.get("warped"):
+                self._last_warp_from_map = map_id
+                self._last_warp_turn = turn
+                executed = True
+            else:
+                self._failed_warps_until[(map_id, warp_target[0], warp_target[1])] = turn + 10
+
+        if not executed:
+            talked, talk_out = self._try_talk_to_npc(state, turn, blocked)
+            if talked:
+                action_name = "talk_npc"
+                outcome = talk_out
+                executed = True
+
+        if not executed and self._post_rollback_roam_turns <= 0:
+            # Avoid picking known warp tiles to already-visited maps as exploration frontiers (prevents immediate door re-entry).
+            avoid_warps = {
+                (int(w["x"]), int(w["y"]))
+                for w in warps
+                if int(w["dest_map_id"]) in visited_maps
+            }
+            target = _find_nearest_frontier((px, py), visited, blocked, max_radius=18, avoid=avoid_warps)
+            if target is None or tick.turns_since_progress >= 15:
+                target = _find_nearest_frontier((px, py), visited, blocked, max_radius=40, avoid=avoid_warps)
+            if target is not None:
+                res = self.macros.navigate_to(target[0], target[1], max_steps=12, run=True, turn_num=turn)
+                action_name = "navigate_to"
+                outcome = f"nav({target[0]},{target[1]})->{res['reason']}"
+                if res.get("reason") != "no_path_found":
+                    executed = True
+
+        if not executed:
+            if self._post_rollback_roam_turns > 0:
+                self._post_rollback_roam_turns -= 1
+            # On large outdoor maps, bias roaming Up/Right to push toward Route 201 / Sandgem Town.
+            if len(visited) >= 100:
+                d = self.rng.choice(["Up", "Up", "Right", "Left", "Down"])
+            else:
+                d = self.rng.choice(["Up", "Down", "Left", "Right"])
+            res = self.macros.move_steps(d, count=6, run=True, turn_num=turn)
+            action_name = "move_steps"
+            outcome = f"roam({d})->{res['stopped_reason']}"
+
+        return action_name, outcome
+
     def step(self, turn: int) -> dict[str, Any]:
         """Execute one fast exploration/battle step and return telemetry."""
         state = self.ram.read_state()
@@ -253,80 +469,45 @@ class FastExplorerWorker:
         self._record_map_discoveries(state)
         log_dialogue_if_present(state, self.memory, turn)
 
-        if state.ui_state == "battle":
-            outcome = self._step_battle(state)
-            action_name = "battle_step"
+        if state.ui_state == "emulator_unavailable":
+            self.macros.wait_seconds(0.25)
+            outcome = "wait:emulator_unavailable"
+            action_name = "wait_seconds"
+        elif state.ui_state == "battle" and not self._stale_battle_detected:
+            outcome = self._step_battle(state, turn=turn)
+            if outcome == "stale_battle_overworld" and state.game_loaded and "map_id" in state.overworld:
+                action_name, outcome = self._step_overworld(state, turn, tick)
+            else:
+                action_name = "battle_step"
+        elif state.ui_state == "battle" and self._stale_battle_detected and state.game_loaded and "map_id" in state.overworld:
+            opp = (state.battle or {}).get("opponent")
+            if opp and int(opp.get("hp", 0)) > 0:
+                self._stale_battle_detected = False
+                outcome = self._step_battle(state, turn=turn)
+                action_name = "battle_step"
+            else:
+                action_name, outcome = self._step_overworld(state, turn, tick)
+                if any(
+                    err in outcome
+                    for err in ("cannot_navigate_in_state:", "cannot_move_in_state:", "not_in_overworld:")
+                ):
+                    # Emulator is genuinely in battle (movement locked); clear stale flag and resume battle handling.
+                    self._stale_battle_detected = False
+                    self._battle_overworld_pos = (
+                        int(state.overworld["map_id"]),
+                        int(state.overworld.get("x", 0)),
+                        int(state.overworld.get("y", 0)),
+                    )
+                    outcome = self._step_battle(state, turn=turn)
+                    action_name = "battle_step"
         elif not state.game_loaded or not state.can_move or state.ui_state in ("title_or_intro", "dialogue", "menu", "cutscene_or_locked"):
-            self._battle_turns = 0
+            self._reset_battle_state()
             res = self.macros.press_sequence(["A"], hold_frames=4, delay_frames=4)
             outcome = f"press_A:{res}"
             action_name = "press_sequence"
         else:
-            self._battle_turns = 0
-            map_id = int(state.overworld["map_id"])
-            px = int(state.overworld["x"])
-            py = int(state.overworld["y"])
-            visited = self.memory.get_visited_tiles(map_id)
-            visited_maps = self.memory.get_visited_maps()
-            blocked = self.memory.get_blocked_tiles(map_id)
-            warps = state.map_events.get("warps") or []
-
-            warp_target: tuple[int, int] | None = None
-            # 1. Highest priority: enter any warp leading to an unvisited map (unless on cooldown)!
-            for w in warps:
-                wpos = (int(w["x"]), int(w["y"]))
-                cooldown = self._failed_warps_until.get((map_id, wpos[0], wpos[1]), 0)
-                if int(w["dest_map_id"]) not in visited_maps and wpos not in blocked and turn >= cooldown:
-                    warp_target = wpos
-                    break
-
-            # 2. Anti-loop escape: only warp out if inside a small/indoor room (< 100 visited tiles)
-            #    so we don't warp back indoors when exploring an outdoor town/route!
-            if warp_target is None and tick.turns_since_progress >= 8 and warps and len(visited) < 100:
-                candidates = [
-                    (int(w["x"]), int(w["y"]))
-                    for w in warps
-                    if (int(w["x"]), int(w["y"])) not in blocked
-                    and turn >= self._failed_warps_until.get((map_id, int(w["x"]), int(w["y"])), 0)
-                ]
-                if candidates:
-                    warp_target = self.rng.choice(candidates)
-
-            executed = False
-            if warp_target is not None:
-                res = self.macros.enter_warp(warp_target[0], warp_target[1], max_steps=16, turn_num=turn)
-                action_name = "enter_warp"
-                outcome = f"warp({warp_target[0]},{warp_target[1]})->{res.get('to_map_name') or res.get('reason')}"
-                if res.get("warped"):
-                    executed = True
-                else:
-                    self._failed_warps_until[(map_id, warp_target[0], warp_target[1])] = turn + 10
-
-            if not executed:
-                talked, talk_out = self._try_talk_to_npc(state, turn, blocked)
-                if talked:
-                    action_name = "talk_npc"
-                    outcome = talk_out
-                    executed = True
-
-            if not executed:
-                target = _find_nearest_frontier((px, py), visited, blocked)
-                if target is not None and tick.turns_since_progress < 15:
-                    res = self.macros.navigate_to(target[0], target[1], max_steps=8, run=True, turn_num=turn)
-                    action_name = "navigate_to"
-                    outcome = f"nav({target[0]},{target[1]})->{res['reason']}"
-                    if res.get("reason") != "no_path_found":
-                        executed = True
-
-            if not executed:
-                # On large outdoor maps (e.g. Twinleaf Town), bias roaming North/Up to push toward Route 201!
-                if len(visited) >= 100:
-                    d = self.rng.choice(["Up", "Up", "Left", "Right", "Down"])
-                else:
-                    d = self.rng.choice(["Up", "Down", "Left", "Right"])
-                res = self.macros.move_steps(d, count=4, run=True, turn_num=turn)
-                action_name = "move_steps"
-                outcome = f"roam({d})->{res['stopped_reason']}"
+            self._reset_battle_state()
+            action_name, outcome = self._step_overworld(state, turn, tick)
 
         cur_map = state.overworld.get("map_id") if state.game_loaded else None
         cur_x = state.overworld.get("x") if state.game_loaded else None

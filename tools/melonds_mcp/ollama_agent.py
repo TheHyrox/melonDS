@@ -23,8 +23,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SERVER_PY = REPO_ROOT / "tools" / "melonds_mcp" / "server.py"
 
-TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
-FENCED_JSON_RE = re.compile(r"```(?:json|tool_call)?\s*(\{.*?\})\s*```", re.DOTALL)
+TOOL_CALL_TAG_RE = re.compile(r"(?:<|```)?tool_call>\s*(\{.*?\})\s*(?:</tool_call>|```)?", re.DOTALL)
+FENCED_JSON_RE = re.compile(r"```(?:json|tool_call>?)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 
 class MCPStdioClient:
@@ -111,10 +111,44 @@ def mcp_tools_to_ollama(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return converted
 
 
+def _extract_balanced_json_after_marker(text: str) -> list[str]:
+    """Extract balanced JSON objects following tool_call> markers even if closing tags are missing."""
+    out: list[str] = []
+    for m in re.finditer(r"(?:<|```)?tool_call>\s*\{", text):
+        start = text.find("{", m.start())
+        if start < 0:
+            continue
+        depth = 0
+        in_str = False
+        esc = False
+        for idx in range(start, len(text)):
+            ch = text[idx]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        out.append(text[start : idx + 1])
+                        break
+    return out
+
+
 def parse_prompt_tool_calls(text: str) -> list[dict[str, Any]]:
-    """Extract tool calls from <tool_call>{...}</tool_call> or fenced JSON blocks."""
+    """Extract tool calls from <tool_call>{...}</tool_call>, ```tool_call>{...}, or fenced JSON blocks."""
     calls: list[dict[str, Any]] = []
-    matches = TOOL_CALL_TAG_RE.findall(text)
+    matches = _extract_balanced_json_after_marker(text)
+    if not matches:
+        matches = TOOL_CALL_TAG_RE.findall(text)
     if not matches:
         # Only fall back to fenced JSON if it looks like a tool call object
         for block in FENCED_JSON_RE.findall(text):

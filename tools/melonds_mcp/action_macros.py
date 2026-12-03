@@ -232,6 +232,96 @@ class ActionMacros:
             "end_pos": end_pos,
         }
 
+    def explore_direction(
+        self,
+        direction: str,
+        max_steps: int = 16,
+        run: bool = True,
+        turn_num: int = 0,
+    ) -> dict[str, Any]:
+        """Push in a cardinal direction, sidestepping around trees/ledges/obstacles until map change or max_steps."""
+        dname = direction.strip().capitalize()
+        if dname not in VALID_DIRECTIONS:
+            raise ValueError(f"Invalid direction {direction!r}; expected Up/Down/Left/Right")
+        max_steps = max(1, min(32, int(max_steps)))
+        perp_dirs = ["Left", "Right"] if dname in ("Up", "Down") else ["Up", "Down"]
+
+        state = self.ram.read_state()
+        if not state.game_loaded or state.ui_state != "overworld":
+            return {
+                "direction": dname,
+                "steps_completed": 0,
+                "stopped_reason": f"not_in_overworld:{state.ui_state}",
+                "start_pos": None,
+                "end_pos": None,
+            }
+
+        start_map = state.overworld.get("map_id")
+        start_x = state.overworld.get("x")
+        start_y = state.overworld.get("y")
+        start_pos = (start_map, start_x, start_y)
+        total_steps = 0
+        stopped_reason = "completed"
+        perp_idx = 0
+
+        while total_steps < max_steps:
+            res = self.move_steps(dname, 1, run=run, turn_num=turn_num)
+            total_steps += int(res.get("steps_completed", 0))
+            reason = str(res.get("stopped_reason", "completed"))
+            if reason.startswith("map_changed:") or reason.startswith("ui_changed:"):
+                stopped_reason = reason
+                break
+            if reason == "blocked":
+                # Try sidestepping around the obstacle, then resume primary direction.
+                escaped = False
+                for attempt in range(2):
+                    sdir = perp_dirs[(perp_idx + attempt) % 2]
+                    for _ in range(2):
+                        if total_steps >= max_steps:
+                            break
+                        sres = self.move_steps(sdir, 1, run=run, turn_num=turn_num)
+                        total_steps += int(sres.get("steps_completed", 0))
+                        sreason = str(sres.get("stopped_reason", "completed"))
+                        if sreason.startswith("map_changed:") or sreason.startswith("ui_changed:"):
+                            stopped_reason = sreason
+                            escaped = True
+                            break
+                        if sreason == "blocked":
+                            break
+                        # Check if primary direction opened up after this sidestep.
+                        probe = self.move_steps(dname, 1, run=run, turn_num=turn_num)
+                        total_steps += int(probe.get("steps_completed", 0))
+                        preason = str(probe.get("stopped_reason", "completed"))
+                        if preason.startswith("map_changed:") or preason.startswith("ui_changed:"):
+                            stopped_reason = preason
+                            escaped = True
+                            break
+                        if preason == "completed":
+                            perp_idx = (perp_idx + attempt) % 2
+                            escaped = True
+                            break
+                    if escaped:
+                        break
+                if stopped_reason.startswith("map_changed:") or stopped_reason.startswith("ui_changed:"):
+                    break
+                if not escaped:
+                    stopped_reason = "blocked_all_sides"
+                    break
+
+        end_state = self.ram.read_state()
+        end_pos = (
+            (end_state.overworld.get("map_id"), end_state.overworld.get("x"), end_state.overworld.get("y"))
+            if end_state.game_loaded
+            else None
+        )
+        return {
+            "direction": dname,
+            "steps_completed": total_steps,
+            "stopped_reason": stopped_reason,
+            "start_pos": start_pos,
+            "end_pos": end_pos,
+        }
+
     def navigate_to(
         self,
         target_x: int,
@@ -250,13 +340,34 @@ class ActionMacros:
                 "reason": f"cannot_navigate_in_state:{state.ui_state}",
             }
 
-        start_map = state.overworld["map_id"]
+        start_map = state.overworld.get("map_id")
+        init_x = state.overworld.get("x")
+        init_y = state.overworld.get("y")
+        if start_map is None or init_x is None or init_y is None:
+            return {
+                "arrived": False,
+                "steps_taken": 0,
+                "reason": "overworld_coords_unavailable",
+            }
+        if abs(target_x - init_x) + abs(target_y - init_y) > 80:
+            return {
+                "arrived": False,
+                "steps_taken": 0,
+                "position": {"map_id": start_map, "x": init_x, "y": init_y},
+                "reason": "target_out_of_map_range",
+            }
         steps_taken = 0
         replans = 0
 
         while steps_taken < max_steps:
-            cur_x = state.overworld["x"]
-            cur_y = state.overworld["y"]
+            cur_x = state.overworld.get("x")
+            cur_y = state.overworld.get("y")
+            if cur_x is None or cur_y is None:
+                return {
+                    "arrived": False,
+                    "steps_taken": steps_taken,
+                    "reason": "overworld_coords_unavailable",
+                }
             if (cur_x, cur_y) == (target_x, target_y):
                 return {
                     "arrived": True,
@@ -314,17 +425,44 @@ class ActionMacros:
                 return {
                     "arrived": False,
                     "steps_taken": steps_taken,
-                    "position": {"map_id": start_map, "x": state.overworld["x"], "y": state.overworld["y"]},
+                    "position": {"map_id": start_map, "x": state.overworld.get("x"), "y": state.overworld.get("y")},
                     "reason": "too_many_obstacles",
                 }
 
-        cur_pos = (state.overworld["x"], state.overworld["y"])
+        cur_x = state.overworld.get("x")
+        cur_y = state.overworld.get("y")
+        cur_pos = (cur_x, cur_y)
         return {
             "arrived": cur_pos == (target_x, target_y),
             "steps_taken": steps_taken,
             "position": {"map_id": start_map, "x": cur_pos[0], "y": cur_pos[1]},
             "reason": "arrived" if cur_pos == (target_x, target_y) else "max_steps_reached",
         }
+
+    def _check_warp_transition(
+        self,
+        start_map: int,
+        direction: str | None = None,
+        polls: int = 8,
+    ) -> dict[str, Any] | None:
+        """Poll briefly across a warp screen-fade (cutscene_or_locked) to confirm map change."""
+        for i in range(max(1, polls)):
+            cur = self.ram.read_state()
+            cur_map = cur.overworld.get("map_id") if cur.game_loaded else None
+            if cur.game_loaded and cur_map is not None and int(cur_map) != start_map:
+                out: dict[str, Any] = {
+                    "warped": True,
+                    "from_map": start_map,
+                    "to_map": int(cur_map),
+                    "to_map_name": cur.overworld.get("map_name"),
+                }
+                if direction is not None:
+                    out["direction"] = direction
+                return out
+            if cur.ui_state != "cutscene_or_locked" and i >= 1:
+                break
+            self._sleep_frames(15)
+        return None
 
     def enter_warp(
         self,
@@ -338,35 +476,96 @@ class ActionMacros:
         if not state.game_loaded or state.ui_state != "overworld":
             return {"warped": False, "reason": f"not_in_overworld:{state.ui_state}"}
 
-        start_map = int(state.overworld["map_id"])
-        nav = self.navigate_to(target_x, target_y, max_steps=max_steps, turn_num=turn_num)
+        start_map_raw = state.overworld.get("map_id")
+        if start_map_raw is None:
+            return {"warped": False, "reason": "overworld_coords_unavailable"}
+        start_map = int(start_map_raw)
+        nav = self.navigate_to(target_x, target_y, max_steps=max_steps, run=True, turn_num=turn_num)
         after_nav = self.ram.read_state()
-        if after_nav.game_loaded and int(after_nav.overworld["map_id"]) != start_map:
+        after_map = after_nav.overworld.get("map_id") if after_nav.game_loaded else None
+        if after_nav.game_loaded and after_map is not None and int(after_map) != start_map:
             return {
                 "warped": True,
                 "from_map": start_map,
-                "to_map": int(after_nav.overworld["map_id"]),
+                "to_map": int(after_map),
                 "to_map_name": after_nav.overworld.get("map_name"),
             }
+        if nav.get("reason") == "ui_changed:cutscene_or_locked":
+            warped = self._check_warp_transition(start_map)
+            if warped is not None:
+                return warped
         if not nav.get("arrived"):
+            # If we stopped adjacent to the warp tile (e.g. door/stairs tile marked blocked), step into it directly.
+            if after_nav.game_loaded and after_nav.ui_state == "overworld":
+                ax_raw, ay_raw = after_nav.overworld.get("x"), after_nav.overworld.get("y")
+                if ax_raw is not None and ay_raw is not None:
+                    ax, ay = int(ax_raw), int(ay_raw)
+                    if abs(ax - target_x) + abs(ay - target_y) == 1:
+                        for dname, (dx, dy) in VALID_DIRECTIONS.items():
+                            if (ax + dx, ay + dy) == (target_x, target_y):
+                                res = self.move_steps(dname, count=1, turn_num=turn_num)
+                                stopped = res.get("stopped_reason", "")
+                                if "map_changed" in stopped or stopped == "ui_changed:cutscene_or_locked":
+                                    warped = self._check_warp_transition(start_map, direction=dname)
+                                    if warped is not None:
+                                        return warped
+                                break
             return {"warped": False, "reason": nav.get("reason", "could_not_reach_warp")}
 
         # Gen 4 doors/stairs often trigger 1 tile past the visual mat (e.g. Down for doors, Right/Left/Up for stairs).
         opposite = {"Down": "Up", "Up": "Down", "Left": "Right", "Right": "Left"}
+        open_back_dirs: list[str] = []
         for dname in ("Down", "Right", "Left", "Up"):
             res = self.move_steps(dname, count=1, turn_num=turn_num)
-            if "map_changed" in res.get("stopped_reason", ""):
-                cur = self.ram.read_state()
-                return {
-                    "warped": True,
-                    "direction": dname,
-                    "from_map": start_map,
-                    "to_map": int(cur.overworld["map_id"]) if cur.game_loaded else None,
-                    "to_map_name": cur.overworld.get("map_name") if cur.game_loaded else None,
-                }
+            stopped = res.get("stopped_reason", "")
+            if "map_changed" in stopped or stopped == "ui_changed:cutscene_or_locked":
+                warped = self._check_warp_transition(start_map, direction=dname)
+                if warped is not None:
+                    return warped
+                if stopped == "ui_changed:cutscene_or_locked":
+                    return {"warped": False, "reason": "ui_changed:cutscene_or_locked"}
+            elif res.get("steps_completed", 0) == 0:
+                # Door/stairs fade animations can lag a few frames behind move_steps; poll briefly before trying another dir.
+                warped = self._check_warp_transition(start_map, direction=dname, polls=3)
+                if warped is not None:
+                    return warped
             if res.get("steps_completed", 0) > 0:
+                open_back_dirs.append(dname)
                 # Stepped onto open floor instead of warp; step back to the warp mat
-                self.move_steps(opposite[dname], count=1, turn_num=turn_num)
+                back_res = self.move_steps(opposite[dname], count=1, turn_num=turn_num)
+                back_stopped = back_res.get("stopped_reason", "")
+                if "map_changed" in back_stopped or back_stopped == "ui_changed:cutscene_or_locked":
+                    warped = self._check_warp_transition(start_map, direction=opposite[dname])
+                    if warped is not None:
+                        return warped
+                else:
+                    warped = self._check_warp_transition(start_map, direction=opposite[dname], polls=2)
+                    if warped is not None:
+                        return warped
+
+        # Fallback: if we started already standing on (target_x, target_y) and none of the above triggered,
+        # step off onto an open adjacent tile and back onto the warp tile once.
+        if not open_back_dirs:
+            return {"warped": False, "reason": "warp_not_triggered"}
+
+        d_off = open_back_dirs[0]
+        off_res = self.move_steps(d_off, count=1, turn_num=turn_num)
+        off_stopped = off_res.get("stopped_reason", "")
+        if "map_changed" in off_stopped or off_stopped == "ui_changed:cutscene_or_locked":
+            warped = self._check_warp_transition(start_map, direction=d_off)
+            if warped is not None:
+                return warped
+        if off_res.get("steps_completed", 0) > 0:
+            d_on = opposite[d_off]
+            on_res = self.move_steps(d_on, count=1, turn_num=turn_num)
+            on_stopped = on_res.get("stopped_reason", "")
+            if "map_changed" in on_stopped or on_stopped == "ui_changed:cutscene_or_locked":
+                warped = self._check_warp_transition(start_map, direction=d_on)
+                if warped is not None:
+                    return warped
+            warped = self._check_warp_transition(start_map, direction=d_on, polls=3)
+            if warped is not None:
+                return warped
 
         return {"warped": False, "reason": "warp_not_triggered"}
 

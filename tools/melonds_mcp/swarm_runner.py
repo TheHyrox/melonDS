@@ -30,7 +30,11 @@ def _find_melonds_bin() -> str:
     env_bin = os.environ.get("MELONDS_BIN")
     if env_bin and Path(env_bin).is_file():
         return env_bin
-    for candidate in (REPO_ROOT / "build" / "melonDS", REPO_ROOT / "build" / "melonDS.exe"):
+    for candidate in (
+        REPO_ROOT / "build" / "melonDS",
+        REPO_ROOT / "build" / "melonDS.app" / "Contents" / "MacOS" / "melonDS",
+        REPO_ROOT / "build" / "melonDS.exe",
+    ):
         if candidate.is_file():
             return str(candidate)
     found = shutil.which("melonDS")
@@ -69,12 +73,13 @@ def main() -> int:
     parser.add_argument("--base-port", type=int, default=7878)
     parser.add_argument("--rom", default=str(DEFAULT_ROM))
     parser.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
-    parser.add_argument("--model", default=os.environ.get("OLLAMA_MODEL", "qwen3-vl:4b"))
+    parser.add_argument("--model", default=os.environ.get("OLLAMA_MODEL", "qwen3-vl:8b"))
     parser.add_argument("--headless", action="store_true", default=True, help="Run melonDS with QT_QPA_PLATFORM=offscreen.")
     parser.add_argument("--gui", action="store_true", help="Disable offscreen mode and show melonDS windows.")
     parser.add_argument("--no-screenshot", action="store_true", help="Run VLM in RAM-only mode.")
     parser.add_argument("--reflect-every", type=int, default=50, help="Run VLM reflection every N turns.")
-    parser.add_argument("--savestate", help="Optional .ml1 savestate to load into every worker on startup.")
+    parser.add_argument("--savestate", help="Optional .ml1/.mln savestate to load into every worker on startup.")
+    parser.add_argument("--fresh-savestate", action="store_true", help="Ignore best_checkpoint.ml1 and load --savestate directly.")
     args = parser.parse_args()
 
     rom_path = Path(args.rom).resolve()
@@ -98,11 +103,16 @@ def main() -> int:
 
     try:
         emu_env = os.environ.copy()
-        if args.headless and not args.gui:
+        if args.headless and not args.gui and sys.platform != "darwin":
             emu_env.setdefault("QT_QPA_PLATFORM", "offscreen")
 
         # 1. Spawn N melonDS instances
-        savestate_path = str(Path(args.savestate).resolve()) if args.savestate else None
+        checkpoint_path = state_dir / "best_checkpoint.ml1"
+        if not args.fresh_savestate and checkpoint_path.is_file() and checkpoint_path.stat().st_size > 0:
+            savestate_path = str(checkpoint_path.resolve())
+            print(f"[swarm] Resuming from checkpoint: {savestate_path}")
+        else:
+            savestate_path = str(Path(args.savestate).resolve()) if args.savestate else None
         if savestate_path and not Path(savestate_path).is_file():
             raise FileNotFoundError(f"Savestate not found: {savestate_path}")
 
@@ -129,6 +139,7 @@ def main() -> int:
                 print(f"[swarm] melonDS worker_{idx} listening on 127.0.0.1:{port} (pid={proc.pid})")
 
         # 2. Spawn VLM brain on worker_0
+        worker_specs: list[tuple[str, list[str]]] = []
         vlm_cmd = [
             sys.executable,
             str(TOOLS_DIR / "play_agent.py"),
@@ -144,7 +155,13 @@ def main() -> int:
         ]
         if args.no_screenshot:
             vlm_cmd.append("--no-screenshot")
-        procs.append(subprocess.Popen(vlm_cmd))
+        worker_specs.append(("vlm-0", vlm_cmd))
+        worker_procs: dict[str, subprocess.Popen[Any]] = {}
+        worker_restarts: dict[str, int] = {}
+        p_vlm = subprocess.Popen(vlm_cmd)
+        procs.append(p_vlm)
+        worker_procs["vlm-0"] = p_vlm
+        worker_restarts["vlm-0"] = 0
         print(f"[swarm] VLM brain (vlm-0) started on port {args.base_port}")
 
         # 3. Spawn N-1 FastExplorerWorkers
@@ -159,11 +176,29 @@ def main() -> int:
                 "--memory-db", str(shared_db),
                 "--savestate-dir", str(state_dir / f"worker_{idx}" / "savestates"),
             ]
-            procs.append(subprocess.Popen(fast_cmd))
+            worker_specs.append((wid, fast_cmd))
+            p_fast = subprocess.Popen(fast_cmd)
+            procs.append(p_fast)
+            worker_procs[wid] = p_fast
+            worker_restarts[wid] = 0
             print(f"[swarm] FastExplorer ({wid}) started on port {port}")
 
         print(f"[swarm] Running {args.workers} workers sharing {shared_db}. Press Ctrl+C to stop.")
         while not stop_requested:
+            for wid, cmd in worker_specs:
+                proc = worker_procs[wid]
+                rc = proc.poll()
+                if rc is not None and not stop_requested:
+                    if worker_restarts[wid] < 5:
+                        worker_restarts[wid] += 1
+                        print(f"[swarm] Worker {wid} exited (code={rc}); restarting ({worker_restarts[wid]}/5)...")
+                        time.sleep(2.0)
+                        new_proc = subprocess.Popen(cmd)
+                        procs.append(new_proc)
+                        worker_procs[wid] = new_proc
+                    else:
+                        print(f"[swarm] Worker {wid} exited (code={rc}); max restarts reached.")
+                        worker_restarts[wid] = 6  # log once
             time.sleep(1.0)
         return 0
     finally:

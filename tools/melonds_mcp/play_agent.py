@@ -59,6 +59,19 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "explore_direction",
+        "description": "Push in a cardinal direction (Up, Down, Left, Right) for up to 32 steps, automatically sidestepping around trees, fences, and obstacles until reaching a new map or battle.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "direction": {"type": "string", "enum": ["Up", "Down", "Left", "Right"], "description": "Primary direction to push toward."},
+                "max_steps": {"type": "integer", "description": "Maximum total steps (1..32, default 16)."},
+                "run": {"type": "boolean", "description": "Hold B to run (default true)."},
+            },
+            "required": ["direction"],
+        },
+    },
+    {
         "name": "navigate_to",
         "description": "Navigate to target (x, y) coordinates on the current overworld map using A* pathfinding around known obstacles.",
         "inputSchema": {
@@ -83,6 +96,16 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 "max_steps": {"type": "integer", "description": "Maximum steps to attempt (1..60, default 30)."},
             },
             "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "talk_npc",
+        "description": "Walk adjacent to an NPC (N) from the RAM summary/Local Map, face them, and press A to talk.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "npc_id": {"type": "integer", "description": "Optional NPC ID from the RAM summary (defaults to nearest NPC)."},
+            },
         },
     },
     {
@@ -193,12 +216,12 @@ Before every turn, you receive:
 3. Your persistent Scratchpad (goals + last 10 actions) and relevant Long-Term Knowledge.
 
 ## How to Play Efficiently (Sinnoh Region — Pokémon Pearl)
-- You are in **Sinnoh** (Twinleaf Town → Rival's House → Route 201 → Lake Verity → Sandgem Town → Oreburgh). Never invent Kanto locations like Route 22.
+- You are in **Sinnoh** (Twinleaf Town → Route 201 → Sandgem Town → Route 202 (north of Sandgem Town) → Jubilife City → Oreburgh). Jubilife City is beyond Route 202, north of Sandgem Town. Never invent Kanto locations like Route 22.
 - In the overworld, you receive an ASCII Local Map (`@`=You, `W`=Warp/Stairs/Door, `N`=NPC, `I`=Interactable, `#`=Blocked, `.`=Visited, `?`=Unexplored) plus exact `(x, y)` coordinates for every Warp, NPC, and Interactable!
 - To leave a room or building, call `enter_warp(x, y)` on a `W` (stairs/door) tile — it walks onto the mat and takes the extra step into the stairs/door to trigger the map change. To talk to an NPC (`N`) or inspect an object (`I`), walk next to it and press `A`.
 - **DO NOT** use `tap_screen` in the overworld (the bottom Pokéball is idle; touchscreen is ONLY for battles, Pokétch, or naming screens).
 - **DO NOT** call `wait_seconds` in the overworld; only use it during black-screen fades/cutscenes.
-- Use `move_steps` or `navigate_to(x, y)` in the overworld instead of pressing one tile at a time.
+- Use `explore_direction(direction, max_steps=16)` to push across routes (e.g. East on Route 201 toward Sandgem Town, or North on Route 202 toward Jubilife City) — it automatically sidesteps trees/obstacles. Use `move_steps` or `navigate_to(x, y)` for short/exact moves.
 - Use `press_sequence` to advance dialogue (`["A"]` or `["A", "A"]`) or navigate menus.
 - In battles (`UI: battle`), the RAM summary lists all 4 battle menu options (`FIGHT=(128,96)`, `BAG=(45,160)`, `POKEMON=(128,165)`, `RUN=(210,160)`) and all usable moves with their exact type effectiveness and touchscreen coordinates (`tap_screen(x, y)`). Tap `FIGHT (128, 96)`, then tap the best move slot (or press `A` to advance battle text).
 - Save important story/map discoveries with `save_knowledge` and keep your goal current with `update_goal`.
@@ -217,13 +240,24 @@ def dispatch_agent_tool(
 ) -> dict[str, Any]:
     """Execute one high-level agent tool and return a JSON-serializable result."""
     if name == "move_steps":
+        raw_count = args.get("count", args.get("steps_requested", args.get("steps", 1)))
         return macros.move_steps(
             direction=str(args.get("direction", "Down")),
-            count=int(args.get("count", 1)),
+            count=int(raw_count),
             run=bool(args.get("run", False)),
             turn_num=turn_num,
         )
+    if name == "explore_direction":
+        direction = str(args.get("direction", "Up"))
+        return macros.explore_direction(
+            direction=direction,
+            max_steps=int(args.get("max_steps", 16)),
+            run=bool(args.get("run", True)),
+            turn_num=turn_num,
+        )
     if name == "navigate_to":
+        if args.get("x") is None or args.get("y") is None:
+            return {"arrived": False, "error": "navigate_to requires integer 'x' and 'y' target coordinates."}
         return macros.navigate_to(
             target_x=int(args["x"]),
             target_y=int(args["y"]),
@@ -232,12 +266,46 @@ def dispatch_agent_tool(
             turn_num=turn_num,
         )
     if name == "enter_warp":
+        if args.get("x") is None or args.get("y") is None:
+            return {"warped": False, "error": "enter_warp requires integer 'x' and 'y' coordinates of a W (Warp) tile."}
         return macros.enter_warp(
             target_x=int(args["x"]),
             target_y=int(args["y"]),
             max_steps=int(args.get("max_steps", 30)),
             turn_num=turn_num,
         )
+    if name == "talk_npc":
+        if not state.game_loaded or state.ui_state != "overworld":
+            return {"talked": False, "reason": f"not_in_overworld:{state.ui_state}"}
+        npcs = state.map_events.get("npcs") or []
+        if not npcs:
+            return {"talked": False, "reason": "no_npcs_on_map"}
+        px, py = int(state.overworld.get("x", 0)), int(state.overworld.get("y", 0))
+        req_id = args.get("npc_id")
+        target_npc = None
+        if req_id is not None:
+            target_npc = next((n for n in npcs if int(n["id"]) == int(req_id)), None)
+        if target_npc is None:
+            target_npc = min(npcs, key=lambda n: abs(int(n["x"]) - px) + abs(int(n["y"]) - py))
+        nx, ny, nid = int(target_npc["x"]), int(target_npc["y"]), int(target_npc["id"])
+        from action_macros import VALID_DIRECTIONS
+        opposite = {"Up": "Down", "Down": "Up", "Left": "Right", "Right": "Left"}
+        blocked = memory.get_blocked_tiles(int(state.overworld["map_id"]))
+        adj = [
+            (nx + dx, ny + dy, opposite[d])
+            for d, (dx, dy) in VALID_DIRECTIONS.items()
+            if (nx + dx, ny + dy) == (px, py) or (nx + dx, ny + dy) not in blocked
+        ]
+        if not adj:
+            return {"talked": False, "npc_id": nid, "reason": "no_adjacent_tile"}
+        adj.sort(key=lambda c: abs(c[0] - px) + abs(c[1] - py))
+        ax, ay, face_dir = adj[0]
+        if (ax, ay) != (px, py):
+            nav = macros.navigate_to(ax, ay, max_steps=16, run=False, turn_num=turn_num)
+            if not nav.get("arrived"):
+                return {"talked": False, "npc_id": nid, "reason": nav.get("reason", "nav_failed")}
+        macros.press_sequence([face_dir, "A", "A"], hold_frames=4, delay_frames=6)
+        return {"talked": True, "npc_id": nid, "x": nx, "y": ny, "facing": face_dir}
     if name == "press_sequence":
         btns = args.get("buttons", ["A"])
         if isinstance(btns, str):
@@ -291,6 +359,65 @@ def dispatch_agent_tool(
     raise ValueError(f"Unknown agent tool: {name}")
 
 
+def _is_poisoned_goal(current_goal: str, sub_goal: str) -> bool:
+    """Detect meta/warp-debugging goals that trap the VLM in coordinate loops."""
+    combined = f"{current_goal} {sub_goal}".lower()
+    poison_markers = (
+        "warp offset",
+        "warp route",
+        "warp trigger frequency",
+        "monitoring the warp",
+        "30 consecutive steps",
+        "consistent warp",
+        "utilizing the pokémon center",
+        "utilizing the pokemon center",
+        "npc#2 at (105,875)",
+        "npc#2 at (105, 875)",
+    )
+    if any(m in combined for m in poison_markers):
+        return True
+    if re.search(r"\(\s*\d+\s*,\s*\d+\s*\)", current_goal or ""):
+        return True
+    return False
+
+
+def _summarize_action_entry(entry: dict[str, Any]) -> str:
+    """Format a recent action without raw JSON dicts so small VLMs don't copy output keys as args."""
+    turn = entry.get("turn", "?")
+    action = str(entry.get("action", "?"))
+    args = entry.get("args") or {}
+    outcome = str(entry.get("outcome", ""))
+    arg_str = ""
+    if "x" in args and "y" in args:
+        arg_str = f"({args['x']},{args['y']})"
+    elif "direction" in args:
+        arg_str = f"({args['direction']})"
+    elif "buttons" in args:
+        arg_str = f"({','.join(str(b) for b in args['buttons'])})"
+
+    short_out = outcome[:50]
+    m_json = re.search(r"\{.*\}", outcome)
+    if m_json:
+        try:
+            obj = json.loads(m_json.group(0))
+            if isinstance(obj, dict):
+                if obj.get("warped"):
+                    short_out = f"warped:{obj.get('from_map')}->{obj.get('to_map')}"
+                elif obj.get("arrived"):
+                    short_out = f"arrived({obj.get('steps_taken', 0)}steps)"
+                elif "reason" in obj:
+                    short_out = str(obj["reason"])
+                elif "stopped_reason" in obj:
+                    short_out = f"{obj['stopped_reason']}({obj.get('steps_completed', 0)}steps)"
+                elif "error" in obj:
+                    short_out = f"error:{str(obj['error'])[:35]}"
+                elif "pressed" in obj:
+                    short_out = f"pressed:{','.join(obj['pressed'])}"
+        except Exception:
+            pass
+    return f"T{turn}:{action}{arg_str}->{short_out}"
+
+
 def build_turn_prompt(
     *,
     turn: int,
@@ -300,9 +427,14 @@ def build_turn_prompt(
 ) -> str:
     """Build a compact, bounded per-turn user prompt from RAM + persistent memory."""
     pad = memory.get_scratchpad()
+    if _is_poisoned_goal(pad.get("current_goal", ""), pad.get("sub_goal", "")):
+        pad = memory.update_goal(
+            current_goal="Advance Pokémon Pearl story through Sinnoh: go to Jubilife City and find your rival to give him a parcel",
+            sub_goal="Go to Jubilife City (beyond Route 202, north of Sandgem Town) and find your rival to give him a parcel",
+        )
     cur_map = state.overworld.get("map_id") if state.game_loaded else None
     kb_facts = memory.get_relevant_knowledge(map_id=cur_map, limit=6)
-    reflections = memory.get_recent_reflections(limit=2)
+    reflections = memory.get_recent_reflections(limit=2, actionable_only=True)
 
     lines = [
         f"=== TURN {turn} | Progress Score: {tick.progress_score} (delta {tick.score_delta:+}) | Loop Penalty: -{tick.loop_penalty} | Stuck Turns: {tick.turns_since_progress} ===",
@@ -322,11 +454,40 @@ def build_turn_prompt(
             blocked_tiles=blocked,
         )
         lines.extend(["", "## Local Map", ascii_map])
+        from action_macros import VALID_DIRECTIONS
         from fast_explorer import _find_nearest_frontier
         px, py = int(state.overworld.get("x", 0)), int(state.overworld.get("y", 0))
-        frontier = _find_nearest_frontier((px, py), visited, blocked)
+        blocked_dirs = [
+            f"{d} ({px + dx},{py + dy})"
+            for d, (dx, dy) in VALID_DIRECTIONS.items()
+            if (px + dx, py + dy) in blocked
+        ]
+        open_dirs = [
+            d for d, (dx, dy) in VALID_DIRECTIONS.items()
+            if (px + dx, py + dy) not in blocked
+        ]
+        if blocked_dirs:
+            lines.append(f"Blocked Adjacent: {', '.join(blocked_dirs)} | Open Adjacent: {', '.join(open_dirs) or 'none'}")
+        frontier = _find_nearest_frontier((px, py), visited, blocked, max_radius=30)
         if frontier is not None:
             lines.append(f"Suggested Unexplored Tile: navigate_to(x={frontier[0]}, y={frontier[1]})")
+        warps = state.map_events.get("warps") or []
+        if warps:
+            visited_maps = memory.get_visited_maps()
+            unvisited_w = [
+                f"({w['x']},{w['y']})->{w.get('dest_map_name', w.get('dest_map_id'))} (Map {w['dest_map_id']})"
+                for w in warps
+                if int(w["dest_map_id"]) not in visited_maps
+            ]
+            visited_w = [
+                f"({w['x']},{w['y']})->{w.get('dest_map_name', w.get('dest_map_id'))} (Map {w['dest_map_id']})"
+                for w in warps
+                if int(w["dest_map_id"]) in visited_maps
+            ]
+            if unvisited_w:
+                lines.append(f"Unvisited Warps (PRIORITY enter_warp): {', '.join(unvisited_w[:4])}")
+            if visited_w:
+                lines.append(f"Already-Visited Warps: {', '.join(visited_w[:4])}")
 
     lines.extend([
         "",
@@ -335,7 +496,7 @@ def build_turn_prompt(
         f"- Sub-Goal: {pad['sub_goal']}",
     ])
     if pad["last_actions"]:
-        recent = ", ".join(f"T{a['turn']}:{a['action']}->{a['outcome'][:60]}" for a in pad["last_actions"][-5:])
+        recent = ", ".join(_summarize_action_entry(a) for a in pad["last_actions"][-5:])
         lines.append(f"- Recent Actions: {recent}")
 
     if kb_facts:
@@ -365,18 +526,90 @@ def build_turn_prompt(
             for a in pad["last_actions"][-4:]
         )
     )
+    recent_blocked_move = (
+        len(pad["last_actions"]) >= 2
+        and all(
+            a.get("action") == "move_steps" and '"stopped_reason":"blocked"' in str(a.get("outcome", ""))
+            for a in pad["last_actions"][-2:]
+        )
+    )
+    recent_failed_nav = (
+        len(pad["last_actions"]) >= 2
+        and all(
+            a.get("action") == "navigate_to"
+            and any(err in str(a.get("outcome", "")) for err in ("too_many_obstacles", "no_path_found", "target_out_of_map_range"))
+            for a in pad["last_actions"][-2:]
+        )
+    )
+    goal_coord_mismatch = False
+    if state.game_loaded and state.ui_state == "overworld" and cur_map is not None:
+        px_cur = state.overworld.get("x")
+        py_cur = state.overworld.get("y")
+        if px_cur is not None and py_cur is not None:
+            for m_coord in re.finditer(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)", f"{pad['current_goal']} {pad['sub_goal']}"):
+                gx, gy = int(m_coord.group(1)), int(m_coord.group(2))
+                if abs(gx - int(px_cur)) + abs(gy - int(py_cur)) > 80:
+                    goal_coord_mismatch = True
+                    break
+
     if tick.stuck_alert:
         lines.extend(["", tick.stuck_alert])
-    elif recent_press_a and state.game_loaded and state.ui_state == "overworld" and not state.dialogue:
+    elif goal_coord_mismatch:
+        lines.extend([
+            "",
+            f"[HINT: Your goal mentions coordinates from another map, NOT Map {cur_map}. Do NOT call navigate_to on out-of-range coordinates — use enter_warp(x, y) on a W tile on THIS map first!]",
+        ])
+    elif state.ui_state in ("cutscene_or_locked", "dialogue", "title_or_intro"):
+        lines.extend([
+            "",
+            f"[HINT: UI state is '{state.ui_state}' — movement tools are LOCKED. Call press_sequence(buttons=[\"A\"]) to advance, or wait_seconds(1.0) if fading.]",
+        ])
+    elif recent_failed_nav and state.game_loaded and state.ui_state == "overworld":
+        lines.extend([
+            "",
+            "[HINT: Your recent navigate_to calls failed (obstacles/out-of-range). Use ONLY coordinates from the current Local Map, or call enter_warp(x, y) on an Unvisited Warp, or move_steps in an Open Adjacent direction!]",
+        ])
+    elif recent_blocked_move and state.game_loaded and state.ui_state == "overworld":
+        last_dir = pad["last_actions"][-1].get("args", {}).get("direction", "that direction")
+        lines.extend([
+            "",
+            f"[HINT: Your recent move_steps({last_dir}) calls were BLOCKED. Do NOT repeat move_steps({last_dir}) — call navigate_to(x, y) to the Suggested Unexplored Tile or enter_warp(x, y) on a W tile!]",
+        ])
+    elif recent_press_a and state.game_loaded and state.ui_state == "overworld" and not state.dialogue_text:
         lines.extend([
             "",
             "[HINT: You pressed A repeatedly in the overworld without triggering dialogue (you may be toggling a signpost). Do NOT press A again here — call move_steps or navigate_to toward an unexplored '?' tile or map exit!]",
         ])
-    elif tick.turns_since_progress >= 6 and state.game_loaded and (state.map_events.get("warps") or []):
-        lines.extend([
-            "",
-            "[HINT: You are losing score to loop penalties on this map. Use enter_warp(x, y) on a Warp/Stairs/Door (W) to explore a new map!]",
-        ])
+    elif tick.turns_since_progress >= 3 and state.game_loaded and cur_map is not None:
+        visited_maps = memory.get_visited_maps()
+        warps = state.map_events.get("warps") or []
+        unvisited_warps = [w for w in warps if int(w["dest_map_id"]) not in visited_maps]
+        if unvisited_warps:
+            w0 = unvisited_warps[0]
+            lines.extend([
+                "",
+                f"[HINT: You are losing score to loop penalties on this map. Call enter_warp(x={w0['x']}, y={w0['y']}) to explore unvisited {w0.get('dest_map_name', w0['dest_map_id'])}!]",
+            ])
+        elif int(cur_map) == 411:
+            lines.extend([
+                "",
+                "[HINT: All houses in Twinleaf Town are already visited. Do NOT re-enter house doors — head NORTH (Up) toward the top exit around (111,864)..(113,864) to reach Route 201!]",
+            ])
+        elif int(cur_map) == 342:
+            lines.extend([
+                "",
+                "[HINT: You are on Route 201 (Map 342). Call explore_direction('Right', max_steps=20) to push EAST toward Sandgem Town, or explore_direction('Left', max_steps=20) toward Lake Verity.]",
+            ])
+        elif warps and int(cur_map) in (412, 413, 414, 415, 416, 417):
+            # Prefer exiting to Twinleaf Town (411) or downstairs (1F) rather than bouncing upstairs.
+            exit_w = sorted(
+                warps,
+                key=lambda w: (0 if int(w["dest_map_id"]) == 411 else 1, -len(memory.get_visited_tiles(int(w["dest_map_id"])))),
+            )[0]
+            lines.extend([
+                "",
+                f"[HINT: Exit this indoor room via enter_warp(x={exit_w['x']}, y={exit_w['y']}) toward {exit_w.get('dest_map_name', exit_w['dest_map_id'])}!]",
+            ])
 
     lines.extend(["", "Inspect the screenshot and RAM state above, then call the best tool(s) to advance."])
     return "\n".join(lines)
@@ -423,16 +656,40 @@ def run_reflection(
             f"- [{d['map_name']} | {d['speaker']}]: \"{d['text'][:160]}\""
             for d in recent_dialogs
         ]
+        map_context_lines: list[str] = []
+        if state.game_loaded and state.ui_state == "overworld":
+            cur_mid = int(state.overworld.get("map_id", 0))
+            px, py = int(state.overworld.get("x", 0)), int(state.overworld.get("y", 0))
+            visited_set = memory.get_visited_tiles(cur_mid)
+            blocked_set = memory.get_blocked_tiles(cur_mid)
+            from fast_explorer import _find_nearest_frontier
+            frontier = _find_nearest_frontier((px, py), visited_set, blocked_set, max_radius=30)
+            warps_str = ", ".join(
+                f"({w['x']},{w['y']})->{w.get('dest_map_name', w.get('dest_map_id'))}"
+                for w in (state.map_events.get("warps") or [])[:6]
+            )
+            npcs_str = ", ".join(
+                f"NPC#{n['id']}@({n['x']},{n['y']})"
+                for n in (state.map_events.get("npcs") or [])[:6]
+            )
+            map_context_lines = [
+                f"Map Context: Map {cur_mid} | Pos=({px},{py}) | Visited={len(visited_set)} | Blocked={len(blocked_set)}",
+                f"Known Warps: {warps_str or 'none'}",
+                f"Known NPCs: {npcs_str or 'none'}",
+                f"Nearest Unexplored Frontier: {frontier if frontier else 'none'}",
+            ]
         prompt = (
             f"Reflection Trigger: {trigger} at Turn {turn}.\n"
             f"Current Goal: {pad['current_goal']} | Sub-Goal: {pad['sub_goal']}\n"
-            f"Current State: {state.to_summary()}\n\n"
+            f"Current State: {state.to_summary()}\n"
+            + ("\n".join(map_context_lines) + "\n\n" if map_context_lines else "\n")
             + ("Recent Dialogues:\n" + "\n".join(dlg_lines) + "\n\n" if dlg_lines else "")
             + "Last trajectory:\n"
             + ("\n".join(traj_lines) if traj_lines else "(no turns recorded)")
             + "\n\nRespond ONLY with valid JSON:\n"
             '{"summary": "short 1-2 sentence summary", "lessons": ["lesson 1", "lesson 2"], '
-            '"new_goal": "optional updated goal", "new_sub_goal": "optional updated sub-goal"}'
+            '"new_goal": "optional high-level Sinnoh story goal WITHOUT raw (x,y) coords", '
+            '"new_sub_goal": "optional immediate next sub-goal"}'
         )
 
         resp = ollama.chat(
@@ -442,8 +699,9 @@ def run_reflection(
                     "role": "system",
                     "content": (
                         "You are reflecting on your Pokémon Pearl (Sinnoh) gameplay trajectory to extract 1-3 concrete, "
-                        "actionable lessons. Focus on concrete next actions (talking to NPCs, entering warps, moving to Route 201 / Lake Verity). "
-                        "Never invent Kanto locations or passive 'visual scan' sub-goals."
+                        "actionable lessons. Name specific (x, y) warp, NPC, or frontier coordinates from Map Context, "
+                        "or concrete battle/menu actions. NEVER output generic platitudes like 'route planning is unreliable', "
+                        "'visual confirmation is crucial', or 'assess the environment'. Never invent Kanto locations."
                     ),
                 },
                 {"role": "user", "content": prompt},
@@ -472,17 +730,21 @@ def run_reflection(
         stagnant_periodic = (
             trigger == "periodic_50"
             and len(scores) >= 2
-            and max(scores) <= min(scores)
+            and (max(scores) - min(scores)) <= 5.0
         )
+        from memory_store import _is_generic_platitude
         memory.add_reflection(turn=turn, trigger=trigger, summary=summary, lessons=lessons)
         if not stagnant_periodic:
             for lesson in lessons:
-                memory.add_knowledge(topic="reflection", fact=lesson, map_id=cur_map, source="reflection")
-        # Keep the main story current_goal anchored during stagnant periodic reflections;
-        # only allow sub_goal updates so micro-debugging loops don't hijack the primary goal.
-        if new_sub or (new_goal and not stagnant_periodic):
+                if not _is_generic_platitude(lesson):
+                    memory.add_knowledge(topic="reflection", fact=lesson, map_id=cur_map, source="reflection")
+        # Keep the main story current_goal anchored during stagnant periodic reflections
+        # and never let raw (x, y) coordinates hijack the long-term current_goal.
+        goal_has_coords = bool(new_goal and re.search(r"\(\s*\d+\s*,\s*\d+\s*\)", str(new_goal)))
+        allow_new_goal = bool(new_goal and not stagnant_periodic and not goal_has_coords)
+        if new_sub or allow_new_goal:
             memory.update_goal(
-                current_goal=None if stagnant_periodic else new_goal,
+                current_goal=str(new_goal) if allow_new_goal else None,
                 sub_goal=new_sub,
             )
         memory.export_markdown()
@@ -508,6 +770,38 @@ def _capture_screenshot_b64(mcp: Any, max_width: int) -> str | None:
     return None
 
 
+def _record_overworld_warps(state: PearlGameState, memory: MemoryStore) -> None:
+    """Persist newly seen map warps into shared long-term knowledge after map_events stabilize."""
+    if not state.game_loaded or state.ui_state != "overworld":
+        setattr(memory, "_prev_stable_warp_map_id", None)
+        return
+    map_id = state.overworld.get("map_id")
+    if map_id is None:
+        setattr(memory, "_prev_stable_warp_map_id", None)
+        return
+    mid = int(map_id)
+    if getattr(memory, "_prev_stable_warp_map_id", None) != mid:
+        # Wait 1 overworld turn after map transition so map_events in RAM finishes updating.
+        setattr(memory, "_prev_stable_warp_map_id", mid)
+        return
+    px = state.overworld.get("x")
+    py = state.overworld.get("y")
+    map_name = state.overworld.get("map_name", f"Map#{mid}")
+    for w in state.map_events.get("warps") or []:
+        dest_id = int(w["dest_map_id"])
+        if dest_id == mid:
+            continue
+        wx, wy = int(w["x"]), int(w["y"])
+        if px is not None and py is not None and (abs(wx - int(px)) + abs(wy - int(py)) > 80):
+            continue
+        memory.add_knowledge(
+            topic="warp",
+            fact=f"In {map_name} (Map {mid}), warp at ({wx},{wy}) leads to {w['dest_map_name']} (Map {dest_id}).",
+            map_id=mid,
+            source=f"worker:{memory.worker_id}",
+        )
+
+
 def run_single_turn(
     *,
     turn: int,
@@ -530,7 +824,20 @@ def run_single_turn(
     """Execute one complete Perceive -> Watchdog -> (Reflect) -> Think -> Act -> Record turn."""
     state = ram_reader.read_state()
     tick = watchdog.on_turn(turn, state)
+    if state.ui_state == "emulator_unavailable":
+        macros.wait_seconds(0.5)
+        return {
+            "turn": turn,
+            "ui_state": state.ui_state,
+            "progress_score": tick.progress_score,
+            "turns_since_progress": tick.turns_since_progress,
+            "stuck_alert": False,
+            "reflection": None,
+            "actions": [],
+            "outcome": "wait:emulator_unavailable",
+        }
     log_dialogue_if_present(state, memory, turn)
+    _record_overworld_warps(state, memory)
 
     reflection_result = None
     if tick.reflection_trigger:
@@ -618,6 +925,23 @@ def run_single_turn(
     last_action_args: dict[str, Any] = {}
 
     if not parsed_calls:
+        if state.ui_state in ("dialogue", "cutscene_or_locked", "title_or_intro"):
+            parsed_calls = [{"name": "press_sequence", "arguments": {"buttons": ["A"]}}]
+        elif state.game_loaded and state.ui_state == "overworld" and watchdog.same_pos_streak >= 2:
+            from fast_explorer import _find_nearest_frontier
+            cur_mid = state.overworld.get("map_id")
+            px, py = state.overworld.get("x"), state.overworld.get("y")
+            if cur_mid is not None and px is not None and py is not None:
+                frontier = _find_nearest_frontier(
+                    (int(px), int(py)),
+                    memory.get_visited_tiles(int(cur_mid)),
+                    memory.get_blocked_tiles(int(cur_mid)),
+                    max_radius=30,
+                )
+                if frontier is not None:
+                    parsed_calls = [{"name": "navigate_to", "arguments": {"x": frontier[0], "y": frontier[1], "max_steps": 20, "run": True}}]
+
+    if not parsed_calls:
         outcomes.append(f"no_tool_call: {content[:120]}")
         if verbose:
             done_reason = resp.get("done_reason")
@@ -629,6 +953,59 @@ def run_single_turn(
         for call in parsed_calls[:3]:
             tname = call["name"]
             targs = dict(call.get("arguments") or {})
+            # Auto-escape missing coords on navigate_to/enter_warp immediately, or repeated blocked moves when stuck.
+            missing_coords = tname in ("navigate_to", "enter_warp") and (
+                targs.get("x") is None or targs.get("y") is None
+            )
+            if (
+                tname in ("move_steps", "navigate_to", "enter_warp")
+                and state.game_loaded
+                and state.ui_state == "overworld"
+                and (missing_coords or watchdog.same_pos_streak >= 2)
+            ):
+                from action_macros import VALID_DIRECTIONS, _canonical_direction
+                from fast_explorer import _find_nearest_frontier
+                try:
+                    cur_mid = int(state.overworld["map_id"])
+                    px, py = int(state.overworld["x"]), int(state.overworld["y"])
+                    should_escape = missing_coords
+                    if not should_escape and tname == "move_steps":
+                        dname = _canonical_direction(str(targs.get("direction", "Down")))
+                        dx, dy = VALID_DIRECTIONS[dname]
+                        should_escape = (px + dx, py + dy) in memory.get_blocked_tiles(cur_mid)
+                    elif tname == "navigate_to":
+                        tx, ty = targs.get("x"), targs.get("y")
+                        if tx is None or ty is None or abs(int(tx) - px) + abs(int(ty) - py) > 80:
+                            should_escape = True
+                        elif watchdog.same_pos_streak >= 4:
+                            should_escape = True
+                    elif tname == "enter_warp":
+                        if targs.get("x") is None or targs.get("y") is None:
+                            should_escape = True
+                        elif watchdog.same_pos_streak >= 4:
+                            should_escape = True
+                    if should_escape:
+                        visited_maps = memory.get_visited_maps()
+                        warps = state.map_events.get("warps") or []
+                        unvisited_warp = next((w for w in warps if int(w["dest_map_id"]) not in visited_maps), None)
+                        visited_set = memory.get_visited_tiles(cur_mid)
+                        blocked_set = memory.get_blocked_tiles(cur_mid)
+                        frontier = _find_nearest_frontier((px, py), visited_set, blocked_set, max_radius=30)
+                        if unvisited_warp is not None and (tname != "enter_warp" or missing_coords):
+                            tname = "enter_warp"
+                            targs = {"x": int(unvisited_warp["x"]), "y": int(unvisited_warp["y"]), "max_steps": 20}
+                        elif frontier is not None:
+                            tname = "navigate_to"
+                            targs = {"x": frontier[0], "y": frontier[1], "max_steps": 20, "run": True}
+                        elif warps and (tname != "enter_warp" or missing_coords):
+                            w0 = sorted(
+                                warps,
+                                key=lambda w: (0 if int(w["dest_map_id"]) == 411 else 1, -len(memory.get_visited_tiles(int(w["dest_map_id"])))),
+                            )[0]
+                            tname = "enter_warp"
+                            targs = {"x": int(w0["x"]), "y": int(w0["y"]), "max_steps": 20}
+                except Exception:
+                    pass
             last_action_name = tname
             last_action_args = targs
             try:
