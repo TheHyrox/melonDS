@@ -18,11 +18,20 @@ if [[ -n "${DRIVE_BIN_DIR}" && -f "${DRIVE_BIN_DIR}/melonDS" ]]; then
 fi
 
 if [[ ! -x "${MELONDS_BIN}" ]]; then
+  echo "[colab_setup] Ensuring git submodules are initialized..."
+  git -C "${REPO_ROOT}" submodule update --init --recursive
+
   echo "[colab_setup] Installing Linux build dependencies for headless melonDS..."
   sudo apt-get update -qq
+  if apt-cache show qt6-svg-dev >/dev/null 2>&1; then
+    QT_PKGS=(qt6-base-dev qt6-base-private-dev qt6-multimedia-dev qt6-svg-dev)
+  else
+    QT_PKGS=(qtbase6-dev qtbase6-private-dev qtmultimedia6-dev libqt6svg6-dev)
+  fi
   sudo apt-get install -y -qq \
-    cmake ninja-build pkg-config git \
-    qt6-base-dev qt6-multimedia-dev \
+    cmake extra-cmake-modules ninja-build pkg-config git \
+    "${QT_PKGS[@]}" \
+    libcurl4-gnutls-dev libpcap0.8-dev libfaad-dev \
     libsdl2-dev libslirp-dev libarchive-dev libzstd-dev libenet-dev \
     libegl1-mesa-dev libgles2-mesa-dev
 
