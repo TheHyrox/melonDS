@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -189,10 +190,16 @@ class GeminiClient:
         api_key: str = "",
         base_url: str = "https://generativelanguage.googleapis.com/v1beta",
         timeout: float = 300.0,
+        min_interval_sec: float | None = None,
     ) -> None:
         self.api_key = (api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
         self.base_url = base_url.strip().rstrip("/")
         self.timeout = timeout
+        if min_interval_sec is not None:
+            self.min_interval_sec = float(min_interval_sec)
+        else:
+            self.min_interval_sec = float(os.environ.get("GEMINI_MIN_INTERVAL_SEC", "4.2"))
+        self._last_request_ts: float = 0.0
 
     def _post_json(self, url: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
         return _http_post_json(url, payload, headers=headers, timeout=self.timeout)
@@ -265,7 +272,20 @@ class GeminiClient:
         if self.api_key:
             url = f"{url}?key={urllib.parse.quote(self.api_key, safe='')}"
 
-        raw = self._post_json(url, payload, headers={})
+        for attempt in range(3):
+            if self.min_interval_sec > 0 and self._last_request_ts > 0.0:
+                elapsed = time.monotonic() - self._last_request_ts
+                if elapsed < self.min_interval_sec:
+                    time.sleep(self.min_interval_sec - elapsed)
+            self._last_request_ts = time.monotonic()
+            try:
+                raw = self._post_json(url, payload, headers={})
+                break
+            except RuntimeError as exc:
+                if "HTTP 429" in str(exc) and attempt < 2:
+                    time.sleep(8.0 * (attempt + 1))
+                    continue
+                raise
         candidates = raw.get("candidates") or [{}]
         cand = candidates[0] if candidates else {}
         finish_reason = str(cand.get("finishReason") or "STOP").upper()
