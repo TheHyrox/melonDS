@@ -1213,7 +1213,7 @@ def run_single_turn(
                     last_act_name = recent_acts[-1].get("action") if recent_acts else None
                     if last_act_name != "press_sequence":
                         tname = "press_sequence"
-                        targs = {"buttons": ["B", "B", "A"], "hold_frames": 4}
+                        targs = {"buttons": ["B", "B", "B"], "hold_frames": 4}
                     else:
                         esc_dir = ("Right", "Up", "Left", "Down")[turn % 4]
                         tname = "explore_direction"
