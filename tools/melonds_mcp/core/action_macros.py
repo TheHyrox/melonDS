@@ -598,6 +598,37 @@ class ActionMacros:
         self._sleep_frames(hold + 4)
         return {"tapped": {"x": tx, "y": ty}, "hold_frames": hold}
 
+    def switch_pokemon(self, slot: int) -> dict[str, Any]:
+        """Switch to party slot (2..6) during a battle via touchscreen menu."""
+        s = int(slot)
+        if not (2 <= s <= 6):
+            return {"switched": False, "reason": f"invalid_slot:{slot} (must be 2..6)"}
+
+        profile = getattr(self.ram, "profile", None)
+        menu_coords = getattr(profile, "battle_menu_coords", None) or {}
+        poke_btn = menu_coords.get("POKEMON", {"x": 128, "y": 165})
+        party_coords = getattr(profile, "party_switch_coords", None) or (
+            (64, 48),
+            (192, 48),
+            (64, 96),
+            (192, 96),
+            (64, 144),
+            (192, 144),
+        )
+        sx, sy = party_coords[s - 1]
+
+        self.tap_screen(int(poke_btn["x"]), int(poke_btn["y"]), hold_frames=6)
+        self._sleep_frames(20)
+        self.tap_screen(int(sx), int(sy), hold_frames=6)
+        self._sleep_frames(15)
+        self.press_sequence(["A", "A"], hold_frames=6, delay_frames=10)
+        return {
+            "switched": True,
+            "slot": s,
+            "tapped_menu": poke_btn,
+            "tapped_slot": {"x": int(sx), "y": int(sy)},
+        }
+
     def wait_seconds(self, seconds: float) -> dict[str, Any]:
         """Wait for cutscenes, fades, or animations."""
         secs = max(0.1, min(5.0, float(seconds)))

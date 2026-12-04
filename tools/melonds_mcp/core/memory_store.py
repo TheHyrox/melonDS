@@ -192,6 +192,17 @@ class MemoryStore:
             """,
             (self.worker_id, "Progress through Pokémon Pearl", "Explore current area and advance story", now),
         )
+        turn_migrations = (
+            ("prompt_text", "TEXT NOT NULL DEFAULT ''"),
+            ("assistant_thought", "TEXT NOT NULL DEFAULT ''"),
+            ("tool_calls_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("score_delta", "REAL NOT NULL DEFAULT 0.0"),
+            ("model_name", "TEXT NOT NULL DEFAULT ''"),
+            ("profile_id", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for col_name, col_def in turn_migrations:
+            if not self._table_has_column("turns", col_name):
+                self.conn.execute(f"ALTER TABLE turns ADD COLUMN {col_name} {col_def}")
         self.conn.commit()
 
     def close(self) -> None:
@@ -483,12 +494,20 @@ class MemoryStore:
         action_name: str,
         action_args: dict[str, Any],
         outcome: str,
+        *,
+        prompt_text: str = "",
+        assistant_thought: str = "",
+        tool_calls: list[dict[str, Any]] | None = None,
+        score_delta: float = 0.0,
+        model_name: str = "",
+        profile_id: str = "",
     ) -> None:
         self.conn.execute(
             """
             INSERT OR REPLACE INTO turns
-            (worker_id, turn, timestamp, map_id, x, y, ui_state, progress_score, action_name, action_args_json, outcome)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (worker_id, turn, timestamp, map_id, x, y, ui_state, progress_score, action_name, action_args_json, outcome,
+             prompt_text, assistant_thought, tool_calls_json, score_delta, model_name, profile_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 self.worker_id,
@@ -502,6 +521,12 @@ class MemoryStore:
                 action_name,
                 json.dumps(action_args, separators=(",", ":")),
                 outcome[:400],
+                prompt_text,
+                assistant_thought[:1500],
+                json.dumps(tool_calls or [], separators=(",", ":")),
+                float(score_delta),
+                model_name,
+                profile_id,
             ),
         )
         self.conn.commit()

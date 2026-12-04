@@ -19,8 +19,13 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_MCP_ROOT = Path(__file__).resolve().parents[1]
+for _p in (_MCP_ROOT, _MCP_ROOT / "core", _MCP_ROOT / "ui", Path(__file__).resolve().parent):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 from action_macros import VALID_DIRECTIONS, ActionMacros
+from battle_engine import BattleAnalyzer
+from game_profiles import detect_profile_from_ram, get_profile
 from library import GameLibrary
 from memory_store import MemoryStore
 from ollama_agent import MCPStdioClient
@@ -32,7 +37,7 @@ from pokemon_pearl_ram import (
 )
 from watchdog import ProgressWatchdog
 
-DEFAULT_STATE_DIR = Path(__file__).resolve().parents[2] / "reports" / "pearl_agent"
+DEFAULT_STATE_DIR = Path(__file__).resolve().parents[3] / "reports" / "pearl_agent"
 
 
 def _find_nearest_frontier(
@@ -94,6 +99,7 @@ class FastExplorerWorker:
         self._battle_overworld_pos: tuple[int, int, int] | None = None
         self._stale_battle_detected: bool = False
         self._run_attempts: int = 0
+        self._switch_attempts: int = 0
         self._last_rollback_turn: int = -1000
         self._rollback_count: int = 0
         self._consec_rollbacks_no_progress: int = 0
@@ -246,19 +252,36 @@ class FastExplorerWorker:
             return f"battle_advance_text(t={self._battle_turns})"
 
         bmoves = (state.battle or {}).get("moves") or []
+        analyzer = BattleAnalyzer(self.library)
+        analysis = analyzer.analyze_battle(state)
+        rec = analysis.get("recommendation") or {}
+
+        if rec.get("action") == "switch" and self._switch_attempts < 1 and rec.get("best_switch_slot"):
+            self._switch_attempts += 1
+            sw_res = self.macros.switch_pokemon(int(rec["best_switch_slot"]))
+            if sw_res.get("switched"):
+                return f"battle_switch:slot={rec['best_switch_slot']}"
+
         best_mv = None
-        best_score = 0.0
-        for mv in bmoves:
-            if mv.get("pp", 0) <= 0:
-                continue
-            if mv.get("category") == "Status":
-                continue
-            power = int(mv.get("power", 0))
-            eff_power = power if power > 0 else 30
-            score = eff_power * float(mv.get("multiplier", 1.0))
-            if score > best_score:
-                best_score = score
-                best_mv = mv
+        best_slot = rec.get("best_move_slot")
+        if best_slot is not None:
+            for mv in bmoves:
+                if int(mv.get("slot", 0)) == int(best_slot) and int(mv.get("pp", 0)) > 0:
+                    best_mv = mv
+                    break
+        if best_mv is None:
+            best_score = 0.0
+            for mv in bmoves:
+                if mv.get("pp", 0) <= 0:
+                    continue
+                if mv.get("category") == "Status":
+                    continue
+                power = int(mv.get("power", 0))
+                eff_power = power if power > 0 else 30
+                score = eff_power * float(mv.get("multiplier", 1.0))
+                if score > best_score:
+                    best_score = score
+                    best_mv = mv
 
         party = getattr(state, "party", None) or []
         low_hp = bool(
@@ -373,6 +396,7 @@ class FastExplorerWorker:
         self._battle_overworld_pos = None
         self._stale_battle_detected = False
         self._run_attempts = 0
+        self._switch_attempts = 0
 
     def _step_overworld(self, state: PearlGameState, turn: int, tick: Any) -> tuple[str, str]:
         map_id = int(state.overworld["map_id"])
@@ -542,7 +566,7 @@ def main() -> int:
     parser.add_argument("--savestate-dir", default=str(DEFAULT_STATE_DIR / "savestates_fast"))
     parser.add_argument("--max-steps", type=int, default=0, help="0 = run indefinitely.")
     parser.add_argument("--no-fast-forward", action="store_true")
-    parser.add_argument("--profile", help="Optional JSON file overriding PearlMemoryProfile offsets.")
+    parser.add_argument("--profile", help="GameProfile ID (e.g. pearl_usa_rev5, auto) or JSON file overriding offsets.")
     args = parser.parse_args()
 
     stop_requested = False
@@ -556,10 +580,17 @@ def main() -> int:
 
     memory = MemoryStore(args.memory_db, worker_id=args.worker_id)
     library = GameLibrary(memory_store=memory)
-    profile = PearlMemoryProfile.from_json(args.profile) if args.profile else PearlMemoryProfile()
     mcp = MCPStdioClient(args.mcp_host, args.mcp_port)
     try:
         mcp.start()
+        if args.profile and args.profile.strip().lower() == "auto":
+            detected, meta = detect_profile_from_ram(mcp)
+            profile = detected or PearlMemoryProfile()
+            print(f"[{args.worker_id}] Auto-detected profile: {meta}")
+        elif args.profile:
+            profile = get_profile(args.profile)
+        else:
+            profile = PearlMemoryProfile()
         if not args.no_fast_forward:
             try:
                 mcp.call_tool("set_speed", {"fast_forward": True, "limit_fps": False})

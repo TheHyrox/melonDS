@@ -11,6 +11,16 @@ Model Context Protocol (MCP) connector for **melonDS**, enabling AI agents (**ag
    - Pure Python 3 standard-library MCP server (no `pip install` required).
    - Exposes Gemini- and Claude-compatible tool schemas over `stdio`.
 
+## Directory Layout
+
+- `server.py` — Stdio MCP bridge (pure Python 3 stdlib, connects to melonDS on `127.0.0.1:7878`)
+- `core/` — `ollama_agent.py`, `game_profiles.py`, `pokemon_pearl_ram.py`, `library.py`, `battle_engine.py`, `action_macros.py`, `memory_store.py`, `watchdog.py`
+- `agents/` — `play_agent.py`, `fast_explorer.py`, `swarm_runner.py`, `restart_swarm.py`, `bug_hunter.py`
+- `training/` — `export_training_data.py` (SQLite → ChatML/ShareGPT JSONL + Colab QLoRA bundle)
+- `ui/` — `map_visualizer.py`, `dashboard.py`
+- `data/` — Gen 4 Pokédex, moves, type chart, and Sinnoh maps JSONs
+- `tests/` — `test_agent_suite.py`, `test_mcp.py`
+
 ## Setup
 
 ### agy CLI (Antigravity)
@@ -46,12 +56,24 @@ Pull the vision model and run the included bridge (`ollama_agent.py`), which con
 ollama pull qwen3-vl:8b
 
 # Interactive session
-python3 /Users/hyrox/Documents/Code/melonDS/tools/melonds_mcp/ollama_agent.py --model qwen3-vl:8b
+python3 tools/melonds_mcp/core/ollama_agent.py --model qwen3-vl:8b
 
 # Single prompt
-python3 /Users/hyrox/Documents/Code/melonDS/tools/melonds_mcp/ollama_agent.py \
+python3 tools/melonds_mcp/core/ollama_agent.py \
   --model qwen3-vl:8b \
   --prompt "Take a screenshot of melonDS and describe what is on screen."
+```
+
+### Autonomous Play / Swarm / Training Export
+```bash
+# RAM-only autonomous agent
+python3 tools/melonds_mcp/agents/play_agent.py --ram-only --profile auto --model qwen3:14b
+
+# Multi-instance swarm (1 LLM + N-1 fast explorers)
+python3 tools/melonds_mcp/agents/swarm_runner.py --workers 2 --ram-only --profile pearl_usa_rev5
+
+# Export trajectories for Colab QLoRA fine-tuning
+python3 tools/melonds_mcp/training/export_training_data.py --db reports/pearl_swarm/agent_memory.sqlite --output train.jsonl
 ```
 
 ## Available Tools

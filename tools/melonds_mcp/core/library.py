@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-DEFAULT_DATA_DIR = Path(__file__).resolve().parent / "data"
+DEFAULT_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
 
 class GameLibrary:

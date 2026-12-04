@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""
+Revision-aware GameProfile library for Gen 4 and Gen 5 Nintendo DS Pokémon games.
+
+Each profile encodes:
+- NDS cartridge header identity (`game_code` at 0x023FFE0C, `revision` at 0x023FFE1E)
+- Generation-specific party struct size (236 bytes for Gen 4, 220 bytes for Gen 5)
+- Badge names and touchscreen coordinates for battle menus / moves / party switching
+- RAM base pointer & relative offsets (`verified=True` when calibrated on live ROM)
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+SINNOH_BADGES: tuple[str, ...] = (
+    "Coal",
+    "Forest",
+    "Cobble",
+    "Fen",
+    "Relic",
+    "Mine",
+    "Icicle",
+    "Beacon",
+)
+
+JOHTO_KANTO_BADGES: tuple[str, ...] = (
+    "Zephyr",
+    "Hive",
+    "Plain",
+    "Fog",
+    "Storm",
+    "Mineral",
+    "Glacier",
+    "Rising",
+    "Boulder",
+    "Cascade",
+    "Thunder",
+    "Rainbow",
+    "Soul",
+    "Marsh",
+    "Volcano",
+    "Earth",
+)
+
+UNOVA_BADGES: tuple[str, ...] = (
+    "Trio",
+    "Basic",
+    "Insect",
+    "Bolt",
+    "Quake",
+    "Jet",
+    "Freeze",
+    "Legend",
+)
+
+GEN4_BATTLE_MENU_COORDS: dict[str, dict[str, int]] = {
+    "FIGHT": {"x": 128, "y": 96},
+    "BAG": {"x": 45, "y": 160},
+    "POKEMON": {"x": 128, "y": 165},
+    "RUN": {"x": 210, "y": 160},
+}
+
+GEN5_BATTLE_MENU_COORDS: dict[str, dict[str, int]] = {
+    "FIGHT": {"x": 128, "y": 92},
+    "BAG": {"x": 46, "y": 162},
+    "POKEMON": {"x": 128, "y": 164},
+    "RUN": {"x": 210, "y": 162},
+}
+
+DEFAULT_MOVE_SLOT_COORDS: tuple[tuple[int, int], ...] = (
+    (68, 66),
+    (188, 66),
+    (68, 128),
+    (188, 128),
+)
+
+DEFAULT_PARTY_SWITCH_COORDS: tuple[tuple[int, int], ...] = (
+    (64, 48),
+    (192, 48),
+    (64, 96),
+    (192, 96),
+    (64, 144),
+    (192, 144),
+)
+
+
+@dataclass
+class GameProfile:
+    """Revision-aware RAM & UI profile for a Gen 4 / Gen 5 DS Pokémon game."""
+
+    profile_id: str = "pearl_usa_rev5"
+    game_name: str = "Pokémon Pearl (USA)"
+    generation: int = 4
+    region: str = "USA"
+    game_code: str = "APAE"
+    revision: int = 5
+    verified: bool = True
+    notes: str = "Calibrated on Pokémon - Pearl Version (USA) (Rev 5)."
+
+    party_struct_size: int = 236
+    badge_names: tuple[str, ...] = SINNOH_BADGES
+    battle_menu_coords: dict[str, dict[str, int]] = field(
+        default_factory=lambda: {k: dict(v) for k, v in GEN4_BATTLE_MENU_COORDS.items()}
+    )
+    move_slot_coords: tuple[tuple[int, int], ...] = DEFAULT_MOVE_SLOT_COORDS
+    party_switch_coords: tuple[tuple[int, int], ...] = DEFAULT_PARTY_SWITCH_COORDS
+
+    # RAM base pointer & relative offsets (defaults match pearl_usa_rev5)
+    base_ptr_addr: int = 0x02106FC0
+    map_id_offset: int = 0x144C
+    x_offset: int = 0x1454
+    y_offset: int = 0x1458
+    facing_offset: int = 0x24A5C
+    z_offset: int = 0x1460
+    party_count_offset: int = 0x02A8
+    party_data_offset: int = 0x02AC
+    money_offset: int = 0x028C
+    badges_offset: int = 0x0296
+    event_flags_offset: int = 0x0FB0
+    event_flags_len: int = 64
+    map_events_offset: int = 0x23CA0
+    dialogue_ptr_offset: int = 0x29780
+    task_lock_offset: int = 0x2949C
+    dialogue_active_offset: int | None = None
+    menu_active_offset: int | None = None
+    in_battle_offset: int = 0x29C68
+    enemy_pkm_ptr_offset: int = 0x29500
+    enemy_pkm_struct_offset: int = 0x08
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> GameProfile:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        base_id = data.get("profile_id", "pearl_usa_rev5")
+        base_kwargs = asdict(GAME_PROFILES.get(base_id, cls()))
+        int_fields = {
+            "generation",
+            "revision",
+            "party_struct_size",
+            "base_ptr_addr",
+            "map_id_offset",
+            "x_offset",
+            "y_offset",
+            "facing_offset",
+            "z_offset",
+            "party_count_offset",
+            "party_data_offset",
+            "money_offset",
+            "badges_offset",
+            "event_flags_offset",
+            "event_flags_len",
+            "map_events_offset",
+            "dialogue_ptr_offset",
+            "task_lock_offset",
+            "dialogue_active_offset",
+            "menu_active_offset",
+            "in_battle_offset",
+            "enemy_pkm_ptr_offset",
+            "enemy_pkm_struct_offset",
+        }
+        for k, v in data.items():
+            if not hasattr(cls, k):
+                continue
+            if k in int_fields:
+                base_kwargs[k] = None if v is None else (int(v, 0) if isinstance(v, str) else int(v))
+            elif k == "badge_names":
+                base_kwargs[k] = tuple(v)
+            elif k in ("move_slot_coords", "party_switch_coords"):
+                base_kwargs[k] = tuple((int(pair[0]), int(pair[1])) for pair in v)
+            elif k == "battle_menu_coords":
+                base_kwargs[k] = {
+                    str(btn): {"x": int(coords["x"]), "y": int(coords["y"])}
+                    for btn, coords in v.items()
+                }
+            else:
+                base_kwargs[k] = v
+        return cls(**base_kwargs)
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), indent=2)
+
+
+GAME_PROFILES: dict[str, GameProfile] = {
+    "pearl_usa_rev5": GameProfile(
+        profile_id="pearl_usa_rev5",
+        game_name="Pokémon Pearl (USA)",
+        generation=4,
+        region="USA",
+        game_code="APAE",
+        revision=5,
+        verified=True,
+        notes="Calibrated on Pokémon - Pearl Version (USA) (Rev 5).",
+    ),
+    "pearl_usa_rev0": GameProfile(
+        profile_id="pearl_usa_rev0",
+        game_name="Pokémon Pearl (USA)",
+        generation=4,
+        region="USA",
+        game_code="APAE",
+        revision=0,
+        verified=False,
+        base_ptr_addr=0x02106FAC,
+        notes="Unverified placeholder for Pearl USA Rev 0; calibrate offsets on live ROM before use.",
+    ),
+    "diamond_usa_rev5": GameProfile(
+        profile_id="diamond_usa_rev5",
+        game_name="Pokémon Diamond (USA)",
+        generation=4,
+        region="USA",
+        game_code="ADAE",
+        revision=5,
+        verified=False,
+        base_ptr_addr=0x02106FC0,
+        notes="Unverified placeholder for Diamond USA Rev 5; shares DP engine layout.",
+    ),
+    "diamond_usa_rev0": GameProfile(
+        profile_id="diamond_usa_rev0",
+        game_name="Pokémon Diamond (USA)",
+        generation=4,
+        region="USA",
+        game_code="ADAE",
+        revision=0,
+        verified=False,
+        base_ptr_addr=0x02106FAC,
+        notes="Unverified placeholder for Diamond USA Rev 0; calibrate offsets on live ROM.",
+    ),
+    "platinum_usa_rev0": GameProfile(
+        profile_id="platinum_usa_rev0",
+        game_name="Pokémon Platinum (USA)",
+        generation=4,
+        region="USA",
+        game_code="CPUE",
+        revision=0,
+        verified=False,
+        base_ptr_addr=0x02101D40,
+        notes="Unverified placeholder for Platinum USA Rev 0; Platinum shifts save/field struct offsets.",
+    ),
+    "platinum_usa_rev1": GameProfile(
+        profile_id="platinum_usa_rev1",
+        game_name="Pokémon Platinum (USA)",
+        generation=4,
+        region="USA",
+        game_code="CPUE",
+        revision=1,
+        verified=False,
+        base_ptr_addr=0x02101D40,
+        notes="Unverified placeholder for Platinum USA Rev 1; calibrate offsets on live ROM.",
+    ),
+    "heartgold_usa_rev0": GameProfile(
+        profile_id="heartgold_usa_rev0",
+        game_name="Pokémon HeartGold (USA)",
+        generation=4,
+        region="USA",
+        game_code="IPKE",
+        revision=0,
+        verified=False,
+        badge_names=JOHTO_KANTO_BADGES,
+        base_ptr_addr=0x02111880,
+        notes="Unverified placeholder for HeartGold USA Rev 0 (16 Johto/Kanto badges).",
+    ),
+    "soulsilver_usa_rev0": GameProfile(
+        profile_id="soulsilver_usa_rev0",
+        game_name="Pokémon SoulSilver (USA)",
+        generation=4,
+        region="USA",
+        game_code="IPGE",
+        revision=0,
+        verified=False,
+        badge_names=JOHTO_KANTO_BADGES,
+        base_ptr_addr=0x02111880,
+        notes="Unverified placeholder for SoulSilver USA Rev 0 (16 Johto/Kanto badges).",
+    ),
+    "black_usa_rev0": GameProfile(
+        profile_id="black_usa_rev0",
+        game_name="Pokémon Black (USA)",
+        generation=5,
+        region="USA",
+        game_code="IRBO",
+        revision=0,
+        verified=False,
+        party_struct_size=220,
+        badge_names=UNOVA_BADGES,
+        battle_menu_coords={k: dict(v) for k, v in GEN5_BATTLE_MENU_COORDS.items()},
+        base_ptr_addr=0x022349B4,
+        notes="Unverified placeholder for Black USA Rev 0 (Gen 5, 220-byte party struct).",
+    ),
+    "white_usa_rev0": GameProfile(
+        profile_id="white_usa_rev0",
+        game_name="Pokémon White (USA)",
+        generation=5,
+        region="USA",
+        game_code="IRAO",
+        revision=0,
+        verified=False,
+        party_struct_size=220,
+        badge_names=UNOVA_BADGES,
+        battle_menu_coords={k: dict(v) for k, v in GEN5_BATTLE_MENU_COORDS.items()},
+        base_ptr_addr=0x022349D4,
+        notes="Unverified placeholder for White USA Rev 0 (Gen 5, 220-byte party struct).",
+    ),
+    "black2_usa_rev0": GameProfile(
+        profile_id="black2_usa_rev0",
+        game_name="Pokémon Black 2 (USA)",
+        generation=5,
+        region="USA",
+        game_code="IREO",
+        revision=0,
+        verified=False,
+        party_struct_size=220,
+        badge_names=UNOVA_BADGES,
+        battle_menu_coords={k: dict(v) for k, v in GEN5_BATTLE_MENU_COORDS.items()},
+        base_ptr_addr=0x0221E3EC,
+        notes="Unverified placeholder for Black 2 USA Rev 0 (Gen 5, 220-byte party struct).",
+    ),
+    "white2_usa_rev0": GameProfile(
+        profile_id="white2_usa_rev0",
+        game_name="Pokémon White 2 (USA)",
+        generation=5,
+        region="USA",
+        game_code="IRDO",
+        revision=0,
+        verified=False,
+        party_struct_size=220,
+        badge_names=UNOVA_BADGES,
+        battle_menu_coords={k: dict(v) for k, v in GEN5_BATTLE_MENU_COORDS.items()},
+        base_ptr_addr=0x0221E42C,
+        notes="Unverified placeholder for White 2 USA Rev 0 (Gen 5, 220-byte party struct).",
+    ),
+}
+
+
+def get_profile(profile_id_or_path: str) -> GameProfile:
+    """Resolve a GameProfile from a JSON file path or a built-in profile ID."""
+    p = Path(profile_id_or_path)
+    if p.is_file():
+        return GameProfile.from_json(p)
+    key = profile_id_or_path.strip().lower()
+    if key in GAME_PROFILES:
+        return GAME_PROFILES[key]
+    raise KeyError(
+        f"Unknown game profile {profile_id_or_path!r}. "
+        f"Available: {', '.join(sorted(GAME_PROFILES))}"
+    )
+
+
+def list_profiles(
+    generation: int | None = None,
+    verified_only: bool = False,
+) -> list[GameProfile]:
+    """Return built-in GameProfiles filtered by generation and/or verified status."""
+    out: list[GameProfile] = []
+    for prof in GAME_PROFILES.values():
+        if generation is not None and prof.generation != generation:
+            continue
+        if verified_only and not prof.verified:
+            continue
+        out.append(prof)
+    return out
+
+
+def detect_profile_from_header(game_code: str, revision: int) -> tuple[GameProfile | None, bool]:
+    """Match an NDS header (game_code, revision) against GAME_PROFILES.
+
+    Returns (profile, exact_revision_match).
+    """
+    code = game_code.strip().upper()
+    fallback: GameProfile | None = None
+    for prof in GAME_PROFILES.values():
+        if prof.game_code.upper() == code:
+            if prof.revision == int(revision):
+                return prof, True
+            if fallback is None:
+                fallback = prof
+    return fallback, False
+
+
+def _extract_mcp_text(res: dict[str, Any]) -> str:
+    for item in res.get("content", []):
+        if item.get("type") == "text":
+            return str(item.get("text", ""))
+    return ""
+
+
+def detect_profile_from_ram(mcp_client: Any) -> tuple[GameProfile | None, dict[str, Any]]:
+    """Read the NDS header mirror in Main RAM (0x023FFE0C game_code, 0x023FFE1E revision)."""
+    code_res = mcp_client.call_tool(
+        "read_memory",
+        {"domain": "arm9", "address": "0x023FFE0C", "length": 4, "format": "hex"},
+    )
+    rev_res = mcp_client.call_tool(
+        "read_memory",
+        {"domain": "arm9", "address": "0x023FFE1E", "length": 1, "format": "hex"},
+    )
+    code_txt = _extract_mcp_text(code_res)
+    rev_txt = _extract_mcp_text(rev_res)
+
+    game_code = ""
+    try:
+        code_hex = json.loads(code_txt).get("hex", "")
+        game_code = bytes.fromhex(code_hex).decode("ascii", errors="ignore").strip("\x00 ")[:4]
+    except Exception:
+        game_code = ""
+
+    revision = 0
+    try:
+        rev_hex = json.loads(rev_txt).get("hex", "")
+        if rev_hex:
+            revision = int(rev_hex, 16)
+    except Exception:
+        revision = 0
+
+    prof, exact = detect_profile_from_header(game_code, revision)
+    meta = {
+        "game_code": game_code,
+        "revision": revision,
+        "exact_revision_match": exact,
+        "profile_id": prof.profile_id if prof else None,
+        "verified": prof.verified if prof else False,
+    }
+    return prof, meta

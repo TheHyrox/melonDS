@@ -20,8 +20,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SERVER_PY = REPO_ROOT / "tools" / "melonds_mcp" / "server.py"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SERVER_PY = Path(__file__).resolve().parents[1] / "server.py"
 MELONDS_BIN = REPO_ROOT / "build" / "melonDS.app" / "Contents" / "MacOS" / "melonDS"
 
 
@@ -290,7 +290,8 @@ def test_live_melonds() -> None:
 
 
 def test_ollama_agent_helpers() -> None:
-    sys.path.insert(0, str(REPO_ROOT / "tools" / "melonds_mcp"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
     import ollama_agent
     import server
 

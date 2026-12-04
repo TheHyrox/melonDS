@@ -22,8 +22,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_MCP_ROOT = Path(__file__).resolve().parents[1]
+for _p in (_MCP_ROOT, _MCP_ROOT / "core", _MCP_ROOT / "ui", Path(__file__).resolve().parent):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 from action_macros import ActionMacros
+from battle_engine import BattleAnalyzer
+from game_profiles import detect_profile_from_ram, get_profile
 from library import GameLibrary
 from memory_store import MemoryStore
 from ollama_agent import (
@@ -42,7 +47,7 @@ from pokemon_pearl_ram import (
 )
 from watchdog import ProgressWatchdog, WatchdogTick
 
-DEFAULT_STATE_DIR = Path(__file__).resolve().parents[2] / "reports" / "pearl_agent"
+DEFAULT_STATE_DIR = Path(__file__).resolve().parents[3] / "reports" / "pearl_agent"
 
 AGENT_TOOLS: list[dict[str, Any]] = [
     {
@@ -200,6 +205,25 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "required": ["topic", "fact"],
         },
     },
+    {
+        "name": "analyze_battle",
+        "description": "Compute exact Gen 4/5 damage %, OHKO thresholds, speed order, and switch-in scores for the active battle.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "switch_pokemon",
+        "description": "Switch to a healthy bench Pokémon (party slot 2..6) during battle.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot": {"type": "integer", "description": "Party slot number to switch into (2..6)."},
+            },
+            "required": ["slot"],
+        },
+    },
 ]
 
 BASE_SYSTEM_PROMPT = """You are an autonomous AI playing "Pokémon Pearl Version (USA)" on Nintendo DS via melonDS.
@@ -225,6 +249,28 @@ Before every turn, you receive:
 - Use `press_sequence` to advance dialogue (`["A"]` or `["A", "A"]`) or navigate menus.
 - In battles (`UI: battle`), the RAM summary lists all 4 battle menu options (`FIGHT=(128,96)`, `BAG=(45,160)`, `POKEMON=(128,165)`, `RUN=(210,160)`) and all usable moves with their exact type effectiveness and touchscreen coordinates (`tap_screen(x, y)`). Tap `FIGHT (128, 96)`, then tap the best move slot (or press `A` to advance battle text).
 - Save important story/map discoveries with `save_knowledge` and keep your goal current with `update_goal`.
+- Keep your internal reasoning brief (1–3 short sentences) and ALWAYS call a tool immediately."""
+
+RAM_ONLY_SYSTEM_PROMPT = """You are an autonomous AI playing a Gen 4/Gen 5 Pokémon game on Nintendo DS via melonDS in pure RAM-only mode (no screenshots).
+
+## Basic DS Controls You Know
+- D-pad: `Up`, `Down`, `Left`, `Right` (move character or navigate menus)
+- Face buttons: `A` (confirm / talk / interact), `B` (cancel / run), `X` (open pause menu), `Y` (registered key item)
+- Bottom Touchscreen: `tap_screen(x, y)` with `x` in `0..255` and `y` in `0..191` (only for battles, Pokétch, or naming screens).
+
+## RAM-Only Perception & Tools
+Before every turn, you receive:
+1. A compact RAM-to-JSON state + human-readable summary (Map ID, X/Y/Z coordinates, facing, badges, money, party HP/moves/PP/status, opponent HP, dialogue text, and UI state).
+2. In overworld (`UI: overworld`), an ASCII Local Map (`@`=You, `W`=Warp/Stairs/Door, `N`=NPC, `I`=Interactable, `#`=Blocked, `.`=Visited, `?`=Unexplored) plus exact `(x, y)` coordinates for every Warp, NPC, and Interactable.
+3. In battles (`UI: battle`), a Battle Analysis block with exact min/max % damage, OHKO/2HKO flags, speed order, switch-in scores, and recommended action.
+4. Your persistent Scratchpad (goals + last actions) and relevant Long-Term Knowledge.
+
+## How to Play Efficiently
+- To leave a room or building, call `enter_warp(x, y)` on a `W` tile. To talk to an NPC (`N`) or inspect an object (`I`), call `talk_npc` or walk next to it and press `A`.
+- **DO NOT** use `tap_screen` or `wait_seconds` in the overworld unless fading/locked.
+- Use `explore_direction(direction, max_steps=16)` to push across routes, or `navigate_to(x, y)` / `move_steps` for exact movement.
+- Use `press_sequence` to advance dialogue (`["A"]`) or navigate menus.
+- In battles (`UI: battle`), follow the Battle Analysis: tap `FIGHT` then the best move slot, OR call `switch_pokemon(slot)` if your lead is disadvantaged and a healthy bench Pokémon has a strong matchup.
 - Keep your internal reasoning brief (1–3 short sentences) and ALWAYS call a tool immediately."""
 
 
@@ -356,6 +402,10 @@ def dispatch_agent_tool(
         )
         memory.export_markdown()
         return {"saved": True, "id": fact_id}
+    if name == "analyze_battle":
+        return BattleAnalyzer(library).analyze_battle(state)
+    if name == "switch_pokemon":
+        return macros.switch_pokemon(int(args.get("slot", 2)))
     raise ValueError(f"Unknown agent tool: {name}")
 
 
@@ -424,6 +474,7 @@ def build_turn_prompt(
     state: PearlGameState,
     tick: WatchdogTick,
     memory: MemoryStore,
+    library: GameLibrary | None = None,
 ) -> str:
     """Build a compact, bounded per-turn user prompt from RAM + persistent memory."""
     pad = memory.get_scratchpad()
@@ -445,6 +496,10 @@ def build_turn_prompt(
         "## RAM JSON",
         state.to_json(),
     ]
+    if state.game_loaded and state.battle.get("active"):
+        battle_block = BattleAnalyzer(library).format_prompt_block(BattleAnalyzer(library).analyze_battle(state))
+        if battle_block:
+            lines.extend(["", battle_block])
     if state.game_loaded and state.ui_state == "overworld" and cur_map is not None:
         visited = memory.get_visited_tiles(int(cur_map))
         blocked = memory.get_blocked_tiles(int(cur_map))
@@ -853,8 +908,11 @@ def run_single_turn(
             num_predict=num_predict,
         )
 
-    sys_content = BASE_SYSTEM_PROMPT if native_tools else build_prompt_tool_system(AGENT_TOOLS)
-    user_prompt = build_turn_prompt(turn=turn, state=state, tick=tick, memory=memory)
+    if native_tools:
+        sys_content = BASE_SYSTEM_PROMPT if use_screenshot else RAM_ONLY_SYSTEM_PROMPT
+    else:
+        sys_content = build_prompt_tool_system(AGENT_TOOLS)
+    user_prompt = build_turn_prompt(turn=turn, state=state, tick=tick, memory=memory, library=library)
     shot_b64 = _capture_screenshot_b64(mcp, screenshot_max_width) if (use_screenshot or vis_html_path) else None
 
     if vis_html_path:
@@ -1041,6 +1099,12 @@ def run_single_turn(
         action_name=last_action_name,
         action_args=last_action_args,
         outcome=combined_outcome,
+        prompt_text=user_prompt,
+        assistant_thought=(assistant_msg.get("thinking") or content or "")[:1500],
+        tool_calls=parsed_calls[:3],
+        score_delta=tick.score_delta,
+        model_name=model,
+        profile_id=getattr(ram_reader.profile, "profile_id", "pearl_usa_rev5"),
     )
 
     return {
@@ -1069,13 +1133,13 @@ def main() -> int:
     parser.add_argument("--stuck-turns", type=int, default=40)
     parser.add_argument("--reflect-every", type=int, default=50)
     parser.add_argument("--screenshot-max-width", type=int, default=256)
-    parser.add_argument("--no-screenshot", action="store_true", help="RAM-only mode (do not send screenshots to Ollama).")
+    parser.add_argument("--no-screenshot", "--ram-only", dest="no_screenshot", action="store_true", help="RAM-only mode (do not send screenshots to Ollama).")
     parser.add_argument("--fast-forward", action="store_true", help="Enable melonDS fast-forward + shorter macro waits.")
     parser.add_argument("--vis-html", help="Optional HTML file path to write the live AI map overlay each turn.")
     parser.add_argument("--num-predict", type=int, default=4096, help="Max tokens per Ollama response (keep >=2048 for thinking VLMs).")
     parser.add_argument("--tool-mode", choices=["auto", "native", "prompt"], default="auto")
     parser.add_argument("--think", action="store_true")
-    parser.add_argument("--profile", help="Optional JSON file overriding PearlMemoryProfile offsets.")
+    parser.add_argument("--profile", help="GameProfile ID (e.g. pearl_usa_rev5, auto) or JSON file overriding offsets.")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 
@@ -1090,12 +1154,19 @@ def main() -> int:
 
     memory = MemoryStore(args.memory_db, worker_id=args.worker_id)
     library = GameLibrary(memory_store=memory)
-    profile = PearlMemoryProfile.from_json(args.profile) if args.profile else PearlMemoryProfile()
     ollama = OllamaClient(args.ollama_url)
     mcp = MCPStdioClient(args.mcp_host, args.mcp_port)
 
     try:
         mcp.start()
+        if args.profile and args.profile.strip().lower() == "auto":
+            detected, meta = detect_profile_from_ram(mcp)
+            profile = detected or PearlMemoryProfile()
+            print(f"[play_agent] Auto-detected profile: {meta}")
+        elif args.profile:
+            profile = get_profile(args.profile)
+        else:
+            profile = PearlMemoryProfile()
         if args.fast_forward:
             try:
                 mcp.call_tool("set_speed", {"fast_forward": True, "limit_fps": False})

@@ -10,8 +10,8 @@ import sys
 import time
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SWARM_SCRIPT = REPO_ROOT / "tools" / "melonds_mcp" / "swarm_runner.py"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SWARM_SCRIPT = Path(__file__).resolve().parent / "swarm_runner.py"
 LOG_PATH = REPO_ROOT / "reports" / "pearl_swarm" / "swarm_runner.log"
 
 DEFAULT_WORKERS = 2
@@ -38,7 +38,7 @@ def _port_in_use(host: str, port: int) -> bool:
 
 def stop_swarm(base_port: int, workers: int, timeout: float = 10.0) -> None:
     """Gracefully terminate swarm_runner.py and any lingering worker processes."""
-    _pkill("tools/melonds_mcp/swarm_runner.py", "TERM")
+    _pkill("swarm_runner.py", "TERM")
     deadline = time.monotonic() + timeout
     ports = [base_port + i for i in range(workers)]
 
@@ -48,10 +48,10 @@ def stop_swarm(base_port: int, workers: int, timeout: float = 10.0) -> None:
         time.sleep(0.3)
 
     # Clean up any orphaned child processes if swarm_runner did not exit in time.
-    for pat in ("tools/melonds_mcp/play_agent.py", "tools/melonds_mcp/fast_explorer.py", "--mcp-port"):
+    for pat in ("play_agent.py", "fast_explorer.py", "--mcp-port"):
         _pkill(pat, "TERM")
     time.sleep(1.5)
-    for pat in ("tools/melonds_mcp/swarm_runner.py", "tools/melonds_mcp/play_agent.py", "tools/melonds_mcp/fast_explorer.py", "--mcp-port"):
+    for pat in ("swarm_runner.py", "play_agent.py", "fast_explorer.py", "--mcp-port"):
         _pkill(pat, "KILL")
     time.sleep(0.5)
 

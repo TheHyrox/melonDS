@@ -20,8 +20,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-TOOLS_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(TOOLS_DIR))
+_MCP_ROOT = Path(__file__).resolve().parents[1]
+for _p in (_MCP_ROOT, _MCP_ROOT / "core", _MCP_ROOT / "agents", _MCP_ROOT / "training", _MCP_ROOT / "ui"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from action_macros import ActionMacros, astar_path
 from library import GameLibrary
@@ -929,6 +931,292 @@ def test_anti_stagnation_fixes() -> None:
     print("[PASS] Anti-stagnation fixes (tool parsing, reflection cap, warp/move guards, battle/unavail)")
 
 
+def test_game_profiles() -> None:
+    from game_profiles import (
+        GAME_PROFILES,
+        detect_profile_from_header,
+        detect_profile_from_ram,
+        get_profile,
+        list_profiles,
+    )
+    from pokemon_pearl_ram import _lcg_next, _xor_crypt_words, decrypt_gen5_pkm
+
+    assert "pearl_usa_rev5" in GAME_PROFILES and "pearl_usa_rev0" in GAME_PROFILES
+    assert get_profile("pearl_usa_rev5").verified is True
+    assert get_profile("pearl_usa_rev0").verified is False
+    assert get_profile("pearl_usa_rev5").base_ptr_addr != get_profile("pearl_usa_rev0").base_ptr_addr
+
+    gen4 = list_profiles(generation=4)
+    gen5 = list_profiles(generation=5)
+    assert len(gen4) >= 8 and len(gen5) >= 4
+    assert all(p.party_struct_size == 236 for p in gen4)
+    assert all(p.party_struct_size == 220 for p in gen5)
+
+    p_exact, exact = detect_profile_from_header("APAE", 5)
+    assert exact is True and p_exact is not None and p_exact.profile_id == "pearl_usa_rev5"
+    p_fb, exact_fb = detect_profile_from_header("APAE", 99)
+    assert exact_fb is False and p_fb is not None and p_fb.game_code == "APAE"
+
+    mock = FakeMCPClient()
+    mock.write_ram(0x023FFE0C, b"CPUE")
+    mock.write_u8(0x023FFE1E, 1)
+    prof_ram, meta = detect_profile_from_ram(mock)
+    assert prof_ram is not None and prof_ram.profile_id == "platinum_usa_rev1"
+    assert meta["exact_revision_match"] is True
+
+    # Build a synthetic 220-byte Gen 5 party struct (pid=0 so shift=0, no block shuffle)
+    pid = 0x00000001
+    block_a = bytearray(32)
+    struct.pack_into("<HH", block_a, 0x00, 495, 0)  # Snivy (#495)
+    struct.pack_into("<I", block_a, 0x08, 120)
+    block_b = bytearray(32)
+    struct.pack_into("<H", block_b, 0x00, 33)  # Tackle
+    block_b[0x08] = 35
+    dec_core = bytes(block_a) + bytes(block_b) + bytes(64)
+    checksum = sum(struct.unpack_from("<64H", dec_core, 0)) & 0xFFFF
+    enc_core = _xor_crypt_words(dec_core, checksum)
+    dec_battle = bytearray(84)
+    dec_battle[0x04] = 5  # level
+    struct.pack_into("<HH", dec_battle, 0x06, 20, 20)
+    struct.pack_into("<5H", dec_battle, 0x0A, 11, 12, 14, 11, 12)
+    enc_battle = _xor_crypt_words(bytes(dec_battle), pid)
+    header = bytearray(8)
+    struct.pack_into("<I", header, 0x00, pid)
+    struct.pack_into("<H", header, 0x06, checksum)
+    # Note: shift=((1>>13)&0x1F)%24 == 0, so order=(0,1,2,3)
+    raw_g5 = bytes(header) + enc_core + enc_battle
+    assert len(raw_g5) == 220
+    mon5 = decrypt_gen5_pkm(raw_g5)
+    assert mon5 is not None and mon5["species_id"] == 495 and mon5["level"] == 5 and mon5["hp"] == 20
+    print("[PASS] Revision-aware GameProfile library & Gen 5 220-byte decryption tests")
+
+
+def test_battle_engine() -> None:
+    from battle_engine import BattleAnalyzer
+    from library import GameLibrary
+    from pokemon_pearl_ram import PearlGameState
+
+    lib = GameLibrary()
+    analyzer = BattleAnalyzer(lib)
+
+    charizard = {
+        "slot": 1, "species_id": 6, "species": "Charizard", "level": 36,
+        "hp": 110, "max_hp": 110, "status": "OK", "types": ["Fire", "Flying"],
+        "stats": {"atk": 70, "def": 65, "spe": 95, "spa": 100, "spd": 75},
+        "moves": [
+            {"slot": 1, "id": 53, "name": "Flamethrower", "type": "Fire", "category": "Special", "power": 95, "pp": 15},
+            {"slot": 2, "id": 163, "name": "Slash", "type": "Normal", "category": "Physical", "power": 70, "pp": 20},
+        ],
+    }
+    parasect = {
+        "slot": 1, "species_id": 47, "species": "Parasect", "level": 30,
+        "hp": 80, "max_hp": 80, "status": "OK", "types": ["Bug", "Grass"],
+        "stats": {"atk": 75, "def": 65, "spe": 30, "spa": 50, "spd": 65},
+    }
+    est_4x = analyzer.estimate_damage(charizard, parasect, charizard["moves"][0])
+    assert est_4x["multiplier"] == 4.0 and est_4x["stab"] is True and est_4x["guaranteed_ohko"] is True
+
+    # Burn halves physical damage
+    est_norm = analyzer.estimate_damage(charizard, parasect, charizard["moves"][1])
+    charizard_brn = dict(charizard, status="BRN")
+    est_brn = analyzer.estimate_damage(charizard_brn, parasect, charizard["moves"][1])
+    assert est_brn["max_dmg"] < est_norm["max_dmg"]
+
+    # 0x immunity
+    gengar = {
+        "species_id": 94, "species": "Gengar", "level": 35,
+        "hp": 90, "max_hp": 90, "status": "OK", "types": ["Ghost", "Poison"],
+        "stats": {"atk": 60, "def": 55, "spe": 100, "spa": 110, "spd": 65},
+    }
+    est_0x = analyzer.estimate_damage(charizard, gengar, charizard["moves"][1])
+    assert est_0x["multiplier"] == 0.0 and est_0x["max_dmg"] == 0
+
+    # Switch recommendation when lead is walled/0x and bench has strong SE move
+    weak_lead = {
+        "slot": 1, "species_id": 19, "species": "Rattata", "level": 10,
+        "hp": 25, "max_hp": 25, "status": "OK", "types": ["Normal"],
+        "stats": {"atk": 20, "def": 15, "spe": 25, "spa": 12, "spd": 15},
+        "moves": [{"slot": 1, "id": 33, "name": "Tackle", "type": "Normal", "category": "Physical", "power": 35, "pp": 35}],
+    }
+    bench_mon = {
+        "slot": 2, "species_id": 390, "species": "Chimchar", "level": 14,
+        "hp": 40, "max_hp": 40, "status": "OK", "types": ["Fire"],
+        "stats": {"atk": 26, "def": 20, "spe": 28, "spa": 26, "spd": 20},
+        "moves": [{"slot": 1, "id": 52, "name": "Ember", "type": "Fire", "category": "Special", "power": 40, "pp": 25}],
+    }
+    opp_mon = {
+        "species_id": 92, "species": "Gastly", "level": 12,
+        "hp": 30, "max_hp": 30, "status": "OK", "types": ["Ghost", "Poison"],
+        "stats": {"atk": 15, "def": 15, "spe": 24, "spa": 30, "spd": 15},
+    }
+    st = PearlGameState(
+        game_loaded=True,
+        ui_state="battle",
+        party=[weak_lead, bench_mon],
+        battle={"active": True, "opponent": opp_mon, "moves": weak_lead["moves"]},
+    )
+    analysis = analyzer.analyze_battle(st)
+    assert analysis["recommendation"]["action"] == "switch"
+    assert analysis["recommendation"]["best_switch_slot"] == 2
+    block = analyzer.format_prompt_block(analysis)
+    assert "Battle Analysis" in block and "SWITCH" in block
+    print("[PASS] BattleEngine damage, STAB/Burn/4x/0x, speed & switch recommendation tests")
+
+
+def test_ram_only_and_switch_macro() -> None:
+    import play_agent
+    from action_macros import ActionMacros
+    from library import GameLibrary
+    from memory_store import MemoryStore
+    from pokemon_pearl_ram import PearlGameState, PokemonPearlRAMReader
+    from watchdog import WatchdogTick
+
+    assert "no screenshots" in play_agent.RAM_ONLY_SYSTEM_PROMPT.lower()
+    assert "take_screenshot" not in play_agent.RAM_ONLY_SYSTEM_PROMPT.lower()
+
+    with tempfile.TemporaryDirectory() as td:
+        mem = MemoryStore(Path(td) / "mem.sqlite")
+        try:
+            lib = GameLibrary(memory_store=mem)
+            mock = FakeMCPClient()
+            ram = PokemonPearlRAMReader(mock, library=lib)
+            macros = ActionMacros(mock, ram, mem, frame_sleep=0.0)
+
+            sw_res = macros.switch_pokemon(2)
+            assert sw_res["switched"] is True and sw_res["slot"] == 2
+            assert any(
+                call[0] == "inject_input" and call[1].get("touch_x") == 192 and call[1].get("touch_y") == 48
+                for call in mock.calls
+            )
+
+            st = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                party=[{
+                    "slot": 1, "species_id": 390, "species": "Chimchar", "level": 10,
+                    "hp": 28, "max_hp": 28, "status": "OK", "types": ["Fire"],
+                    "stats": {"atk": 20, "def": 16, "spe": 22, "spa": 20, "spd": 16},
+                    "moves": [{"slot": 1, "id": 52, "name": "Ember", "type": "Fire", "category": "Special", "power": 40, "pp": 25}],
+                }],
+                battle={
+                    "active": True,
+                    "opponent": {
+                        "species_id": 396, "species": "Starly", "level": 4,
+                        "hp": 18, "max_hp": 18, "status": "OK", "types": ["Normal", "Flying"],
+                        "stats": {"atk": 12, "def": 10, "spe": 14, "spa": 10, "spd": 10},
+                    },
+                    "moves": [{"slot": 1, "id": 52, "name": "Ember", "type": "Fire", "category": "Special", "power": 40, "pp": 25, "touch_x": 68, "touch_y": 66}],
+                },
+            )
+            prompt = play_agent.build_turn_prompt(
+                turn=1,
+                state=st,
+                tick=WatchdogTick(progress_score=10.0, score_delta=0.0, turns_since_progress=0),
+                memory=mem,
+                library=lib,
+            )
+            assert "Battle Analysis" in prompt and "Ember" in prompt
+            ab = play_agent.dispatch_agent_tool(
+                "analyze_battle", {}, macros=macros, library=lib, memory=mem, state=st, turn_num=1
+            )
+            assert ab["active"] is True and ab["recommendation"]["action"] == "attack"
+        finally:
+            mem.close()
+    print("[PASS] RAM-only system prompt, battle prompt injection & switch_pokemon macro tests")
+
+
+def test_training_exporter() -> None:
+    import sqlite3
+    from export_training_data import emit_colab_bundle, export_trajectories
+    from memory_store import MemoryStore
+
+    with tempfile.TemporaryDirectory() as td:
+        db_path = Path(td) / "legacy.sqlite"
+        # Create a legacy turns table without the new columns to test ALTER TABLE migration
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(
+            """
+            CREATE TABLE turns (
+                worker_id TEXT NOT NULL,
+                turn INTEGER NOT NULL,
+                timestamp REAL NOT NULL,
+                map_id INTEGER,
+                x INTEGER,
+                y INTEGER,
+                ui_state TEXT NOT NULL,
+                progress_score REAL NOT NULL,
+                action_name TEXT NOT NULL,
+                action_args_json TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                PRIMARY KEY (worker_id, turn)
+            );
+            """
+        )
+        conn.close()
+
+        mem = MemoryStore(db_path, worker_id="w0")
+        try:
+            # 1. Good positive-delta turn
+            mem.record_turn(
+                1, 411, 5, 5, "overworld", 152.0, "move_steps", {"direction": "Up", "count": 2},
+                'move_steps={"steps_completed":2}',
+                prompt_text="TURN 1 PROMPT",
+                assistant_thought="Move north toward Route 201.",
+                tool_calls=[{"name": "move_steps", "arguments": {"direction": "Up", "count": 2}}],
+                score_delta=4.0,
+                model_name="qwen3:32b",
+                profile_id="pearl_usa_rev5",
+            )
+            # 2. Duplicate of turn 1 -> should be deduplicated
+            mem.record_turn(
+                2, 411, 5, 5, "overworld", 152.0, "move_steps", {"direction": "Up", "count": 2},
+                'move_steps={"steps_completed":2}',
+                prompt_text="TURN 1 PROMPT",
+                assistant_thought="Move north toward Route 201.",
+                tool_calls=[{"name": "move_steps", "arguments": {"direction": "Up", "count": 2}}],
+                score_delta=4.0,
+            )
+            # 3. Bad outcome -> should be filtered out
+            mem.record_turn(
+                3, 411, 5, 5, "overworld", 152.0, "navigate_to", {"x": 99, "y": 99},
+                'navigate_to={"arrived":false,"reason":"no_path_found"}',
+                prompt_text="TURN 3 PROMPT",
+                tool_calls=[{"name": "navigate_to", "arguments": {"x": 99, "y": 99}}],
+                score_delta=0.0,
+            )
+            # 4. Empty action -> should be filtered out
+            mem.record_turn(
+                4, 411, 5, 5, "overworld", 152.0, "none", {},
+                "no_tool_call: ...",
+                prompt_text="TURN 4 PROMPT",
+                tool_calls=[],
+                score_delta=0.0,
+            )
+        finally:
+            mem.close()
+
+        out_chatml = Path(td) / "train_chatml.jsonl"
+        stats = export_trajectories(db_paths=[db_path], output_path=out_chatml, fmt="chatml")
+        assert stats["exported"] == 1
+        assert stats["skipped_duplicate"] == 1
+        assert stats["skipped_bad_outcome"] == 2
+        lines = out_chatml.read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) == 1
+        rec = json.loads(lines[0])
+        assert rec["messages"][0]["role"] == "system"
+        assert rec["messages"][2]["tool_calls"][0]["function"]["name"] == "move_steps"
+
+        out_sg = Path(td) / "train_sharegpt.jsonl"
+        stats_sg = export_trajectories(db_paths=[db_path], output_path=out_sg, fmt="sharegpt")
+        assert stats_sg["exported"] == 1
+        sg_rec = json.loads(out_sg.read_text(encoding="utf-8").strip())
+        assert "<tool_call>" in sg_rec["conversations"][2]["value"]
+
+        tp, mp = emit_colab_bundle(Path(td) / "colab_bundle")
+        assert tp.is_file() and mp.is_file()
+    print("[PASS] SQLite migration, trajectory filtering/dedup & Colab QLoRA exporter tests")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -937,6 +1225,10 @@ def main() -> int:
     test_watchdog_and_agent_loop()
     test_multi_worker_fast_explorer_and_visualizer()
     test_anti_stagnation_fixes()
+    test_game_profiles()
+    test_battle_engine()
+    test_ram_only_and_switch_macro()
+    test_training_exporter()
     return 0
 
 

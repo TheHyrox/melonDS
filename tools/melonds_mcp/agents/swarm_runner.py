@@ -20,7 +20,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
+MCP_ROOT = Path(__file__).resolve().parents[1]
 TOOLS_DIR = Path(__file__).resolve().parent
 DEFAULT_ROM = REPO_ROOT / "Pokemon - Pearl Version (USA) (Rev 5).nds"
 DEFAULT_STATE_DIR = REPO_ROOT / "reports" / "pearl_swarm"
@@ -76,7 +77,8 @@ def main() -> int:
     parser.add_argument("--model", default=os.environ.get("OLLAMA_MODEL", "qwen3-vl:8b"))
     parser.add_argument("--headless", action="store_true", default=True, help="Run melonDS with QT_QPA_PLATFORM=offscreen.")
     parser.add_argument("--gui", action="store_true", help="Disable offscreen mode and show melonDS windows.")
-    parser.add_argument("--no-screenshot", action="store_true", help="Run VLM in RAM-only mode.")
+    parser.add_argument("--no-screenshot", "--ram-only", dest="no_screenshot", action="store_true", help="Run VLM in RAM-only mode.")
+    parser.add_argument("--profile", help="GameProfile ID (e.g. pearl_usa_rev5, auto) or JSON path.")
     parser.add_argument("--reflect-every", type=int, default=50, help="Run VLM reflection every N turns.")
     parser.add_argument("--savestate", help="Optional .ml1/.mln savestate to load into every worker on startup.")
     parser.add_argument("--fresh-savestate", action="store_true", help="Ignore best_checkpoint.ml1 and load --savestate directly.")
@@ -116,7 +118,7 @@ def main() -> int:
         if savestate_path and not Path(savestate_path).is_file():
             raise FileNotFoundError(f"Savestate not found: {savestate_path}")
 
-        sys.path.insert(0, str(TOOLS_DIR))
+        sys.path.insert(0, str(MCP_ROOT))
         from server import EmulatorClient
 
         for idx in range(args.workers):
@@ -155,6 +157,8 @@ def main() -> int:
         ]
         if args.no_screenshot:
             vlm_cmd.append("--no-screenshot")
+        if args.profile:
+            vlm_cmd.extend(["--profile", args.profile])
         worker_specs.append(("vlm-0", vlm_cmd))
         worker_procs: dict[str, subprocess.Popen[Any]] = {}
         worker_restarts: dict[str, int] = {}
@@ -176,6 +180,8 @@ def main() -> int:
                 "--memory-db", str(shared_db),
                 "--savestate-dir", str(state_dir / f"worker_{idx}" / "savestates"),
             ]
+            if args.profile:
+                fast_cmd.extend(["--profile", args.profile])
             worker_specs.append((wid, fast_cmd))
             p_fast = subprocess.Popen(fast_cmd)
             procs.append(p_fast)

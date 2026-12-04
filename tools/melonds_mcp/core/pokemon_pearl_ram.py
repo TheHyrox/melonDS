@@ -17,7 +17,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-# Gen 4 block permutation table indexed by ((pid >> 13) & 0x1F) % 24.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from game_profiles import GameProfile, SINNOH_BADGES, detect_profile_from_ram, get_profile
+
+# Gen 4/5 block permutation table indexed by ((pid >> 13) & 0x1F) % 24.
 # Each tuple maps physical block slot (0..3) -> logical block (0=A, 1=B, 2=C, 3=D).
 _BLOCK_ORDERS: tuple[tuple[int, int, int, int], ...] = (
     (0, 1, 2, 3), (0, 1, 3, 2), (0, 2, 1, 3), (0, 2, 3, 1), (0, 3, 1, 2), (0, 3, 2, 1),
@@ -84,16 +87,16 @@ def decode_status_condition(status: int) -> str:
     return "/".join(parts) if parts else f"STATUS({status:#x})"
 
 
-def decrypt_gen4_pkm(
+def _decrypt_pkm_blocks(
     raw: bytes,
+    *,
+    expected_size: int,
+    max_species_id: int,
     resolve_species: Callable[[int], str] | None = None,
     resolve_move: Callable[[int], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any] | None:
-    """Decrypt and parse a 236-byte Gen 4 party Pokémon structure.
-
-    Returns None if the slot is empty, uninitialized, or fails checksum/sanity validation.
-    """
-    if len(raw) != 236:
+    """Decrypt and parse a Gen 4 (236-byte) or Gen 5 (220-byte) party Pokémon struct."""
+    if len(raw) != expected_size:
         return None
 
     pid = struct.unpack_from("<I", raw, 0x00)[0]
@@ -114,7 +117,7 @@ def decrypt_gen4_pkm(
 
     block_a, block_b = blocks[0], blocks[1]
     species_id = struct.unpack_from("<H", block_a, 0x00)[0]
-    if not (1 <= species_id <= 493):
+    if not (1 <= species_id <= max_species_id):
         return None
 
     held_item = struct.unpack_from("<H", block_a, 0x02)[0]
@@ -135,7 +138,7 @@ def decrypt_gen4_pkm(
             "pp": pp,
         })
 
-    dec_battle = _xor_crypt_words(raw[0x88:0xEC], pid)
+    dec_battle = _xor_crypt_words(raw[0x88:expected_size], pid)
     status_raw = struct.unpack_from("<I", dec_battle, 0x00)[0]
     level = dec_battle[0x04]
     hp = struct.unpack_from("<H", dec_battle, 0x06)[0]
@@ -158,6 +161,42 @@ def decrypt_gen4_pkm(
         "moves": moves,
         "stats": {"atk": atk, "def": defense, "spe": spe, "spa": spa, "spd": spd},
     }
+
+
+def decrypt_gen4_pkm(
+    raw: bytes,
+    resolve_species: Callable[[int], str] | None = None,
+    resolve_move: Callable[[int], dict[str, Any] | None] | None = None,
+) -> dict[str, Any] | None:
+    """Decrypt and parse a 236-byte Gen 4 party Pokémon structure.
+
+    Returns None if the slot is empty, uninitialized, or fails checksum/sanity validation.
+    """
+    return _decrypt_pkm_blocks(
+        raw,
+        expected_size=236,
+        max_species_id=493,
+        resolve_species=resolve_species,
+        resolve_move=resolve_move,
+    )
+
+
+def decrypt_gen5_pkm(
+    raw: bytes,
+    resolve_species: Callable[[int], str] | None = None,
+    resolve_move: Callable[[int], dict[str, Any] | None] | None = None,
+) -> dict[str, Any] | None:
+    """Decrypt and parse a 220-byte Gen 5 party Pokémon structure.
+
+    Returns None if the slot is empty, uninitialized, or fails checksum/sanity validation.
+    """
+    return _decrypt_pkm_blocks(
+        raw,
+        expected_size=220,
+        max_species_id=649,
+        resolve_species=resolve_species,
+        resolve_move=resolve_move,
+    )
 
 
 def encrypt_gen4_pkm(
@@ -204,52 +243,24 @@ def encrypt_gen4_pkm(
     return bytes(header) + enc_core + enc_battle
 
 
-def decode_badges(bitmask: int) -> list[str]:
-    """Convert an 8-bit Sinnoh badge bitmask into badge names."""
-    return [name for idx, name in enumerate(SINNOH_BADGES) if bitmask & (1 << idx)]
+def decode_badges(bitmask: int, badge_names: tuple[str, ...] = SINNOH_BADGES) -> list[str]:
+    """Convert a badge bitmask into badge names."""
+    return [name for idx, name in enumerate(badge_names) if bitmask & (1 << idx)]
 
 
 @dataclass
-class PearlMemoryProfile:
-    """RAM addresses and relative offsets for Pokémon Pearl (USA, APAE Rev 5)."""
-
-    base_ptr_addr: int = 0x02106FC0
-    map_id_offset: int = 0x144C
-    x_offset: int = 0x1454
-    y_offset: int = 0x1458
-    facing_offset: int = 0x24A5C
-    z_offset: int = 0x1460
-    party_count_offset: int = 0x02A8
-    party_data_offset: int = 0x02AC
-    money_offset: int = 0x028C
-    badges_offset: int = 0x0296
-    event_flags_offset: int = 0x0FB0
-    event_flags_len: int = 64
-    map_events_offset: int = 0x23CA0
-    dialogue_ptr_offset: int = 0x29780
-    task_lock_offset: int = 0x2949C
-    dialogue_active_offset: int | None = None
-    menu_active_offset: int | None = None
-    in_battle_offset: int = 0x29C68
-    enemy_pkm_ptr_offset: int = 0x29500
-    enemy_pkm_struct_offset: int = 0x08
-
-    @classmethod
-    def from_json(cls, path: str | Path) -> PearlMemoryProfile:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        kwargs = {}
-        for k, v in data.items():
-            if hasattr(cls, k):
-                kwargs[k] = int(v, 0) if isinstance(v, str) else int(v)
-        return cls(**kwargs)
+class PearlMemoryProfile(GameProfile):
+    """Backward-compatible alias for Pokémon Pearl (USA, APAE Rev 5) GameProfile."""
 
 
 @dataclass
 class PearlGameState:
-    """Structured snapshot of Pokémon Pearl RAM state."""
+    """Structured snapshot of Gen 4/5 DS Pokémon RAM state."""
 
     game_loaded: bool = False
     ui_state: str = "title_or_intro"
+    profile_id: str = "pearl_usa_rev5"
+    generation: int = 4
     overworld: dict[str, Any] = field(default_factory=dict)
     party: list[dict[str, Any]] = field(default_factory=list)
     battle: dict[str, Any] = field(default_factory=lambda: {"active": False})
@@ -636,25 +647,31 @@ class PokemonPearlRAMReader:
             money = self._read_u32(base + p.money_offset)
             if money > 999999:
                 money = 0
-            badges_mask = self._read_u8(base + p.badges_offset)
-            badges = decode_badges(badges_mask)
+            badges_mask = self._read_u16(base + p.badges_offset) if len(p.badge_names) > 8 else self._read_u8(base + p.badges_offset)
+            badges = decode_badges(badges_mask, p.badge_names)
 
             flags_raw = self._read_bytes(base + p.event_flags_offset, p.event_flags_len)
             story_flags_count = sum(b.bit_count() for b in flags_raw)
 
+            pkm_decoder = decrypt_gen5_pkm if p.generation == 5 else decrypt_gen4_pkm
+            pkm_size = p.party_struct_size
             party_count = self._read_u8(base + p.party_count_offset)
             party: list[dict[str, Any]] = []
             if 1 <= party_count <= 6:
-                raw_party = self._read_bytes(base + p.party_data_offset, party_count * 236)
+                raw_party = self._read_bytes(base + p.party_data_offset, party_count * pkm_size)
                 for idx in range(party_count):
-                    chunk = raw_party[idx * 236 : (idx + 1) * 236]
-                    mon = decrypt_gen4_pkm(
+                    chunk = raw_party[idx * pkm_size : (idx + 1) * pkm_size]
+                    mon = pkm_decoder(
                         chunk,
                         resolve_species=self._resolve_species,
                         resolve_move=self._resolve_move,
                     )
                     if mon is not None:
                         mon["slot"] = idx + 1
+                        if self.library is not None:
+                            sp_info = self.library.get_pokemon(mon["species_id"])
+                            if sp_info:
+                                mon["types"] = list(sp_info.get("types", []))
                         party.append(mon)
 
             in_battle_raw = self._read_u8(base + p.in_battle_offset)
@@ -674,12 +691,16 @@ class PokemonPearlRAMReader:
                 try:
                     opp_party_ptr = self._read_u32(base + p.enemy_pkm_ptr_offset)
                     if _is_valid_ds_ram_ptr(opp_party_ptr):
-                        opp_raw = self._read_bytes(opp_party_ptr + p.enemy_pkm_struct_offset, 236)
-                        opp = decrypt_gen4_pkm(
+                        opp_raw = self._read_bytes(opp_party_ptr + p.enemy_pkm_struct_offset, pkm_size)
+                        opp = pkm_decoder(
                             opp_raw,
                             resolve_species=self._resolve_species,
                             resolve_move=self._resolve_move,
                         )
+                        if opp is not None and self.library is not None:
+                            opp_info = self.library.get_pokemon(opp["species_id"])
+                            if opp_info:
+                                opp["types"] = list(opp_info.get("types", []))
                 except Exception:
                     pass
 
@@ -689,7 +710,7 @@ class PokemonPearlRAMReader:
             )
             battle_info: dict[str, Any] = {"active": in_battle}
             if in_battle:
-                battle_info["options"] = _BATTLE_MENU_COORDS
+                battle_info["options"] = p.battle_menu_coords
                 if opp is not None:
                     battle_info["opponent"] = opp
 
@@ -697,7 +718,7 @@ class PokemonPearlRAMReader:
                     lead_moves: list[dict[str, Any]] = []
                     opp_mon = self.library.get_pokemon(opp["species_id"]) if (opp and self.library) else None
                     for idx, mv in enumerate(party[0].get("moves", [])[:4]):
-                        tx, ty = _MOVE_SLOT_COORDS[idx]
+                        tx, ty = p.move_slot_coords[idx]
                         eff_label = "1x"
                         mult = 1.0
                         m_info = self.library.get_move(mv["id"]) if self.library else None
@@ -743,6 +764,8 @@ class PokemonPearlRAMReader:
             return PearlGameState(
                 game_loaded=True,
                 ui_state=ui_state,
+                profile_id=p.profile_id,
+                generation=p.generation,
                 overworld={
                     "map_id": map_id,
                     "map_name": self._resolve_map_name(map_id),
@@ -781,7 +804,7 @@ def main() -> int:
     try:
         mcp.start()
         lib = GameLibrary()
-        profile = PearlMemoryProfile.from_json(args.profile) if args.profile else PearlMemoryProfile()
+        profile = get_profile(args.profile) if args.profile else PearlMemoryProfile()
         reader = PokemonPearlRAMReader(mcp, library=lib, profile=profile)
         state = reader.read_state()
         print(state.to_json() if args.json else state.to_summary())
