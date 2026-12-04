@@ -317,9 +317,10 @@ def create_llm_client(
             prov = "ollama"
 
     if prov == "gemini":
+        gemini_url = url if (url and "11434" not in url) else "https://generativelanguage.googleapis.com/v1beta"
         return GeminiClient(
             api_key=key or os.environ.get("GEMINI_API_KEY", ""),
-            base_url=url or "https://generativelanguage.googleapis.com/v1beta",
+            base_url=gemini_url,
             timeout=timeout,
         )
     if prov == "openai":
