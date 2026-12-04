@@ -225,6 +225,25 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "required": ["slot"],
         },
     },
+    {
+        "name": "battle_move",
+        "description": "Execute a move in slot 1..4 in one turn during battle (taps FIGHT, selects the move slot, and advances battle text).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot": {"type": "integer", "description": "Move slot number (1..4)."},
+            },
+            "required": ["slot"],
+        },
+    },
+    {
+        "name": "battle_run",
+        "description": "Attempt to flee from a wild battle in one turn (taps RUN and advances battle text).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
 ]
 
 BASE_SYSTEM_PROMPT = """You are an autonomous AI playing "Pokémon Pearl Version (USA)" on Nintendo DS via melonDS.
@@ -248,7 +267,7 @@ Before every turn, you receive:
 - **DO NOT** call `wait_seconds` in the overworld; only use it during black-screen fades/cutscenes.
 - Use `explore_direction(direction, max_steps=16)` to push across routes (e.g. East on Route 201 toward Sandgem Town, or North on Route 202 toward Jubilife City) — it automatically sidesteps trees/obstacles. Use `move_steps` or `navigate_to(x, y)` for short/exact moves.
 - Use `press_sequence` to advance dialogue (`["A"]` or `["A", "A"]`) or navigate menus.
-- In battles (`UI: battle`), the RAM summary lists all 4 battle menu options (`FIGHT=(128,96)`, `BAG=(45,160)`, `POKEMON=(128,165)`, `RUN=(210,160)`) and all usable moves with their exact type effectiveness and touchscreen coordinates (`tap_screen(x, y)`). Tap `FIGHT (128, 96)`, then tap the best move slot (or press `A` to advance battle text).
+- In battles (`UI: battle`), prefer `battle_move(slot)` (1..4) for attacking or `battle_run()` to flee wild battles in a single turn; use `switch_pokemon(slot)` to switch, or `press_sequence(["A"])` when opponent HP is 0.
 - Save important story/map discoveries with `save_knowledge` and keep your goal current with `update_goal`.
 - Keep your internal reasoning brief (1–3 short sentences) and ALWAYS call a tool immediately."""
 
@@ -271,7 +290,7 @@ Before every turn, you receive:
 - **DO NOT** use `tap_screen` or `wait_seconds` in the overworld unless fading/locked.
 - Use `explore_direction(direction, max_steps=16)` to push across routes, or `navigate_to(x, y)` / `move_steps` for exact movement.
 - Use `press_sequence` to advance dialogue (`["A"]`) or navigate menus.
-- In battles (`UI: battle`), follow the Battle Analysis: tap `FIGHT` then the best move slot, OR call `switch_pokemon(slot)` if your lead is disadvantaged and a healthy bench Pokémon has a strong matchup.
+- In battles (`UI: battle`), follow the Battle Analysis: call `battle_move(slot)` (1..4) to attack, `battle_run()` to flee wild battles, or `switch_pokemon(slot)` if your lead is disadvantaged and a healthy bench Pokémon has a strong matchup.
 - Keep your internal reasoning brief (1–3 short sentences) and ALWAYS call a tool immediately."""
 
 
@@ -411,6 +430,40 @@ def dispatch_agent_tool(
         return ab
     if name == "switch_pokemon":
         return macros.switch_pokemon(int(args.get("slot", 2)))
+    if name == "battle_move":
+        slot = max(1, min(4, int(args.get("slot", 1))))
+        bmoves = (state.battle or {}).get("moves") or []
+        default_coords = ((68, 66), (188, 66), (68, 128), (188, 128))
+        tx, ty = default_coords[slot - 1]
+        for mv in bmoves:
+            if int(mv.get("slot", 0)) == slot:
+                tx = int(mv.get("touch_x", tx))
+                ty = int(mv.get("touch_y", ty))
+                break
+        fight_xy = ((state.battle or {}).get("options") or {}).get("FIGHT") or {"x": 128, "y": 96}
+        macros.press_sequence(["B", "B", "A", "A"], hold_frames=4, delay_frames=6)
+        macros._sleep_frames(12)
+        macros.tap_screen(int(fight_xy.get("x", 128)), int(fight_xy.get("y", 96)), hold_frames=6)
+        macros._sleep_frames(28)
+        macros.tap_screen(tx, ty, hold_frames=6)
+        macros._sleep_frames(15)
+        macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+        after = macros.ram.read_state()
+        opp_after = (after.battle or {}).get("opponent") if after.battle else None
+        return {
+            "used_move_slot": slot,
+            "ui_state": after.ui_state,
+            "opp_hp": int(opp_after["hp"]) if (opp_after and "hp" in opp_after) else None,
+        }
+    if name == "battle_run":
+        run_xy = ((state.battle or {}).get("options") or {}).get("RUN") or {"x": 210, "y": 160}
+        macros.press_sequence(["B", "B"], hold_frames=4, delay_frames=6)
+        macros._sleep_frames(12)
+        macros.tap_screen(int(run_xy.get("x", 210)), int(run_xy.get("y", 160)), hold_frames=6)
+        macros._sleep_frames(20)
+        macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+        after = macros.ram.read_state()
+        return {"attempted_run": True, "ui_state": after.ui_state}
     raise ValueError(f"Unknown agent tool: {name}")
 
 

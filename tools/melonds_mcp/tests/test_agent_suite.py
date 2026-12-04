@@ -1712,6 +1712,64 @@ def test_bag_pokedex_and_terrain_grid_ram() -> None:
     print("[PASS] Bag, Pokedex, event_flags_len & Terrain grid RAM-2-JSON test")
 
 
+def test_play_agent_battle_macros() -> None:
+    from play_agent import AGENT_TOOLS, dispatch_agent_tool
+    from pokemon_pearl_ram import PearlGameState
+
+    tool_names = {t["name"] for t in AGENT_TOOLS}
+    assert "battle_move" in tool_names and "battle_run" in tool_names
+
+    class _StubRam:
+        def read_state(self) -> PearlGameState:
+            return PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                battle={"active": True, "opponent": {"species": "Bidoof", "hp": 5, "max_hp": 12}},
+            )
+
+    class _StubMacros:
+        def __init__(self) -> None:
+            self.ram = _StubRam()
+            self.taps: list[tuple[int, int]] = []
+            self.seqs: list[list[str]] = []
+
+        def press_sequence(self, buttons: list[str], hold_frames: int = 4, delay_frames: int = 6) -> dict[str, Any]:
+            self.seqs.append(list(buttons))
+            return {"pressed": buttons}
+
+        def tap_screen(self, x: int, y: int, hold_frames: int = 6) -> dict[str, Any]:
+            self.taps.append((x, y))
+            return {"tapped": {"x": x, "y": y}}
+
+        def _sleep_frames(self, frames: int) -> None:
+            pass
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mem = MemoryStore(Path(tmp) / "m.sqlite", worker_id="t")
+        lib = GameLibrary(memory_store=mem)
+        try:
+            macros = _StubMacros()
+            st = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                battle={
+                    "active": True,
+                    "options": {"FIGHT": {"x": 128, "y": 96}, "RUN": {"x": 210, "y": 160}},
+                    "moves": [{"slot": 2, "name": "Ember", "touch_x": 188, "touch_y": 66}],
+                },
+            )
+            res_mv = dispatch_agent_tool("battle_move", {"slot": 2}, macros=macros, library=lib, memory=mem, state=st, turn_num=1)
+            assert res_mv["used_move_slot"] == 2 and res_mv["opp_hp"] == 5
+            assert macros.taps == [(128, 96), (188, 66)]
+
+            res_run = dispatch_agent_tool("battle_run", {}, macros=macros, library=lib, memory=mem, state=st, turn_num=2)
+            assert res_run["attempted_run"] is True
+            assert macros.taps[-1] == (210, 160)
+        finally:
+            mem.close()
+    print("[PASS] PlayAgent battle_move & battle_run composite macro test")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -1731,6 +1789,7 @@ def main() -> int:
     test_oscillation_npc_cooldown_and_battle_tap_escape()
     test_swarm_diversity_and_border_logging()
     test_bag_pokedex_and_terrain_grid_ram()
+    test_play_agent_battle_macros()
     return 0
 
 
