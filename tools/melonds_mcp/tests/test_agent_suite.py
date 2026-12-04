@@ -1624,6 +1624,44 @@ def test_oscillation_npc_cooldown_and_battle_tap_escape() -> None:
     print("[PASS] Oscillation, NPC cooldown, and battle tap escape regression test")
 
 
+def test_swarm_diversity_and_border_logging() -> None:
+    from fast_explorer import FastExplorerWorker, _worker_exploration_profile
+    from pokemon_pearl_ram import PearlGameState
+
+    s1, d1, _ = _worker_exploration_profile("fast-1")
+    s2, d2, _ = _worker_exploration_profile("fast-2")
+    s3, d3, _ = _worker_exploration_profile("fast-3")
+    assert len({s1, s2, s3}) == 3 and len({d1, d2, d3}) == 3, "Workers must have distinct profiles"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "swarm.sqlite"
+        m1 = MemoryStore(db, worker_id="fast-1")
+        m2 = MemoryStore(db, worker_id="fast-2")
+        try:
+            m1.record_visited_tile(342, 112, 855, turn=1)
+            m2.record_visited_tile(342, 120, 855, turn=1)
+            assert m1.get_visited_tiles(342) == {(112, 855)}
+            assert m1.get_swarm_visited_tiles(342) == {(112, 855), (120, 855)}
+
+            lib = GameLibrary(memory_store=m1)
+            mock = FakeMCPClient()
+            wd = ProgressWatchdog(mock, m1, savestate_dir=Path(tmp) / "ss", savestate_interval_sec=0)
+
+            class _RamStub:
+                def _resolve_map_name(self, map_id: int) -> str:
+                    return "Sandgem Town" if map_id == 336 else f"Map#{map_id}"
+
+            worker = FastExplorerWorker(mock, _RamStub(), None, lib, m1, wd)
+            ov = PearlGameState(game_loaded=True, ui_state="overworld", overworld={"map_id": 342, "map_name": "Route 201"})
+            worker._record_border_transition(ov, "map_changed:342->336", (148, 844), direction="East")
+            facts = m2.search_knowledge("Sandgem Town")
+            assert any("East" in f["fact"] and "336" in f["fact"] for f in facts), f"Expected border fact, got {facts}"
+        finally:
+            m1.close()
+            m2.close()
+    print("[PASS] Swarm worker diversity, shared frontier & border logging test")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -1641,6 +1679,7 @@ def main() -> int:
     test_stale_battle_probe_recovery()
     test_fast_explorer_loop_escapes()
     test_oscillation_npc_cooldown_and_battle_tap_escape()
+    test_swarm_diversity_and_border_logging()
     return 0
 
 

@@ -458,6 +458,14 @@ class MemoryStore:
         ).fetchall()
         return {(int(r["x"]), int(r["y"])) for r in rows}
 
+    def get_swarm_visited_tiles(self, map_id: int) -> set[tuple[int, int]]:
+        """Return union of visited tiles on `map_id` across all workers in the shared DB."""
+        rows = self.conn.execute(
+            "SELECT DISTINCT x, y FROM visited_tiles WHERE map_id = ?",
+            (map_id,),
+        ).fetchall()
+        return {(int(r["x"]), int(r["y"])) for r in rows}
+
     def get_visited_maps(self) -> set[int]:
         rows = self.conn.execute(
             "SELECT DISTINCT map_id FROM visited_tiles WHERE worker_id = ?",

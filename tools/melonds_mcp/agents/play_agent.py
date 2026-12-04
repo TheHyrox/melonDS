@@ -1121,7 +1121,7 @@ def run_single_turn(
                 )
                 if hard_block_hits >= 2:
                     rolled_back = False
-                    if watchdog.same_pos_streak >= 16:
+                    if watchdog.same_pos_streak >= 10:
                         sdir = getattr(watchdog, "savestate_dir", None)
                         if sdir and Path(sdir).is_dir():
                             rings = sorted(Path(sdir).glob("ring_*.ml1"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -1138,8 +1138,14 @@ def run_single_turn(
                                     pass
                     if rolled_back:
                         break
-                    tname = "press_sequence"
-                    targs = {"buttons": ["B", "B", "A"], "hold_frames": 4}
+                    last_act_name = recent_acts[-1].get("action") if recent_acts else None
+                    if last_act_name != "press_sequence":
+                        tname = "press_sequence"
+                        targs = {"buttons": ["B", "B", "A"], "hold_frames": 4}
+                    else:
+                        esc_dir = ("Right", "Up", "Left", "Down")[turn % 4]
+                        tname = "explore_direction"
+                        targs = {"direction": esc_dir, "max_steps": 16, "run": True}
 
             # Break out of cutscene_or_locked ping-pong loops on repeated enter_warp/navigate_to
             if (
@@ -1246,6 +1252,28 @@ def run_single_turn(
                     turn_num=turn,
                 )
                 out_str = json.dumps(res, separators=(",", ":"))
+                if (
+                    tname in ("move_steps", "explore_direction", "navigate_to")
+                    and state.game_loaded
+                    and isinstance(res, dict)
+                ):
+                    stop_r = str(res.get("stopped_reason") or res.get("reason") or "")
+                    if stop_r.startswith("map_changed:"):
+                        try:
+                            from_id_s, to_id_s = stop_r.split(":", 1)[1].split("->")
+                            from_id, to_id = int(from_id_s), int(to_id_s)
+                            from_name = state.overworld.get("map_name") or f"Map#{from_id}"
+                            to_name = ram_reader._resolve_map_name(to_id) if hasattr(ram_reader, "_resolve_map_name") else f"Map#{to_id}"
+                            d_hint = targs.get("direction") or "across border"
+                            px_s, py_s = state.overworld.get("x"), state.overworld.get("y")
+                            memory.add_knowledge(
+                                topic="map_border",
+                                fact=f"From {from_name} (Map {from_id}), heading {d_hint} near ({px_s},{py_s}) leads to {to_name} (Map {to_id}).",
+                                map_id=from_id,
+                                source=f"worker:{memory.worker_id}",
+                            )
+                        except Exception:
+                            pass
             except Exception as exc:
                 out_str = f"error: {exc}"
             outcomes.append(f"{tname}={out_str[:180]}")

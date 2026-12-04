@@ -46,16 +46,19 @@ def _find_nearest_frontier(
     blocked: set[tuple[int, int]],
     max_radius: int = 18,
     avoid: set[tuple[int, int]] | None = None,
+    dir_order: tuple[str, ...] | None = None,
 ) -> tuple[int, int] | None:
     """BFS for the closest unvisited, non-blocked tile."""
     avoid_set = avoid or set()
+    order = dir_order or tuple(VALID_DIRECTIONS.keys())
+    deltas = [VALID_DIRECTIONS[d] for d in order if d in VALID_DIRECTIONS]
     q: deque[tuple[int, int]] = deque([start])
     seen = {start}
     while q:
         cx, cy = q.popleft()
         if (cx, cy) != start and (cx, cy) not in visited and (cx, cy) not in blocked and (cx, cy) not in avoid_set:
             return (cx, cy)
-        for dx, dy in VALID_DIRECTIONS.values():
+        for dx, dy in deltas:
             nx, ny = cx + dx, cy + dy
             if (nx, ny) in seen or (nx, ny) in blocked:
                 continue
@@ -64,6 +67,20 @@ def _find_nearest_frontier(
             seen.add((nx, ny))
             q.append((nx, ny))
     return None
+
+
+def _worker_exploration_profile(worker_id: str) -> tuple[int, tuple[str, ...], list[str]]:
+    """Return (seed, bfs_dir_order, roam_choices) diversified by worker ID."""
+    digits = "".join(ch for ch in worker_id if ch.isdigit())
+    slot = int(digits) % 3 if digits else (sum(ord(c) for c in worker_id) % 3)
+    if slot == 1:
+        # fast-1: East/North bias (pushes across outdoor routes)
+        return 101, ("Right", "Up", "Down", "Left"), ["Right", "Right", "Up", "Up", "Down", "Left"]
+    if slot == 2:
+        # fast-2: South/West bias (explores towns & side paths)
+        return 202, ("Left", "Down", "Up", "Right"), ["Left", "Left", "Down", "Down", "Up", "Right"]
+    # fast-3 / default: North/Left/Right balanced
+    return 303, ("Up", "Left", "Right", "Down"), ["Up", "Up", "Right", "Left", "Down"]
 
 
 class FastExplorerWorker:
@@ -85,8 +102,11 @@ class FastExplorerWorker:
         self.library = library
         self.memory = memory
         self.watchdog = watchdog
-        self.rng = random.Random(rng_seed)
+        wid = getattr(memory, "worker_id", "default")
+        default_seed, self._dir_order, self._roam_bias = _worker_exploration_profile(wid)
+        self.rng = random.Random(default_seed if rng_seed is None else rng_seed)
         self._recorded_warps: set[tuple[int, int, int, int]] = set()
+        self._recorded_borders: set[tuple[int, int]] = set()
         self._recorded_matchups: set[tuple[str, str]] = set()
         self._failed_warps_until: dict[tuple[int, int, int], int] = {}
         self._avoid_nav_until: dict[tuple[int, int, int], int] = {}
@@ -512,14 +532,29 @@ class FastExplorerWorker:
                     del self._avoid_nav_until[(amid, ax, ay)]
                 elif amid == map_id:
                     avoid_warps.add((ax, ay))
-            target = _find_nearest_frontier((px, py), visited, blocked, max_radius=18, avoid=avoid_warps)
+            swarm_visited = (
+                self.memory.get_swarm_visited_tiles(map_id)
+                if hasattr(self.memory, "get_swarm_visited_tiles")
+                else visited
+            )
+            target = _find_nearest_frontier(
+                (px, py), swarm_visited, blocked, max_radius=18, avoid=avoid_warps, dir_order=self._dir_order
+            )
             if target is None or tick.turns_since_progress >= 15:
-                target = _find_nearest_frontier((px, py), visited, blocked, max_radius=40, avoid=avoid_warps)
+                target = _find_nearest_frontier(
+                    (px, py), swarm_visited, blocked, max_radius=40, avoid=avoid_warps, dir_order=self._dir_order
+                )
+            if target is None:
+                target = _find_nearest_frontier(
+                    (px, py), visited, blocked, max_radius=40, avoid=avoid_warps, dir_order=self._dir_order
+                )
             if target is not None:
                 res = self.macros.navigate_to(target[0], target[1], max_steps=12, run=True, turn_num=turn)
                 action_name = "navigate_to"
                 reason = str(res.get("reason", ""))
                 outcome = f"nav({target[0]},{target[1]})->{reason}"
+                if reason.startswith("map_changed:"):
+                    self._record_border_transition(state, reason, (px, py), target)
                 if reason in ("target_out_of_map_range", "ui_changed:cutscene_or_locked", "no_path_found") or reason.startswith("cannot_move_in_state:"):
                     self._avoid_nav_until[(map_id, target[0], target[1])] = turn + 25
                 if reason != "no_path_found":
@@ -528,16 +563,55 @@ class FastExplorerWorker:
         if not executed:
             if self._post_rollback_roam_turns > 0:
                 self._post_rollback_roam_turns -= 1
-            # On large outdoor maps, bias roaming Up/Right to push toward Route 201 / Sandgem Town.
             if len(visited) >= 100:
-                d = self.rng.choice(["Up", "Up", "Right", "Left", "Down"])
+                d = self.rng.choice(self._roam_bias)
             else:
-                d = self.rng.choice(["Up", "Down", "Left", "Right"])
+                d = self.rng.choice(list(self._dir_order))
             res = self.macros.move_steps(d, count=6, run=True, turn_num=turn)
             action_name = "move_steps"
-            outcome = f"roam({d})->{res['stopped_reason']}"
+            reason = str(res["stopped_reason"])
+            outcome = f"roam({d})->{reason}"
+            if reason.startswith("map_changed:"):
+                self._record_border_transition(state, reason, (px, py), direction=d)
 
         return action_name, outcome
+
+    def _record_border_transition(
+        self,
+        state: PearlGameState,
+        reason: str,
+        start_pos: tuple[int, int],
+        target_pos: tuple[int, int] | None = None,
+        direction: str | None = None,
+    ) -> None:
+        """Record seamless outdoor map_changed transitions into shared Knowledge Base."""
+        try:
+            parts = reason.split(":", 1)[1].split("->")
+            from_id, to_id = int(parts[0]), int(parts[1])
+        except (IndexError, ValueError):
+            return
+        if (from_id, to_id) in self._recorded_borders:
+            return
+        self._recorded_borders.add((from_id, to_id))
+        from_name = state.overworld.get("map_name") or f"Map#{from_id}"
+        to_name = self.ram._resolve_map_name(to_id) if hasattr(self.ram, "_resolve_map_name") else f"Map#{to_id}"
+        if direction:
+            dir_hint = direction
+        elif target_pos is not None:
+            dx = target_pos[0] - start_pos[0]
+            dy = target_pos[1] - start_pos[1]
+            if abs(dx) >= abs(dy):
+                dir_hint = "East" if dx > 0 else "West"
+            else:
+                dir_hint = "South" if dy > 0 else "North"
+        else:
+            dir_hint = "across border"
+        self.memory.add_knowledge(
+            topic="map_border",
+            fact=f"From {from_name} (Map {from_id}), heading {dir_hint} near ({start_pos[0]},{start_pos[1]}) leads to {to_name} (Map {to_id}).",
+            map_id=from_id,
+            source=f"worker:{self.memory.worker_id}",
+        )
 
     def step(self, turn: int) -> dict[str, Any]:
         """Execute one fast exploration/battle step and return telemetry."""
