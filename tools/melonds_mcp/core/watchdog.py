@@ -314,8 +314,13 @@ class ProgressWatchdog:
         else:
             self.turns_since_progress += 1
 
-        # Only snapshot ring savestates in clean, movable overworld so battle/blackout loops don't overwrite them.
-        can_snapshot = ui_state == "overworld" and getattr(state, "can_move", True)
+        # Only snapshot ring savestates when actively moving in clean overworld so stuck/locked states never overwrite good rings.
+        can_snapshot = (
+            ui_state == "overworld"
+            and getattr(state, "can_move", True)
+            and self.same_pos_streak < 5
+            and self.stuck_action_streak < 5
+        )
         savestate_path = self._maybe_save_ring_state(ts) if can_snapshot else None
         if can_snapshot and delta > 0:
             self._maybe_save_best_checkpoint(state, score)

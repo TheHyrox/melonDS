@@ -1160,6 +1160,25 @@ def run_single_turn(
                     tname = "press_sequence"
                     targs = {"buttons": ["B", "A", "A"], "hold_frames": 4}
 
+            # Break out of repeated explore_direction(..., blocked_all_sides) in the same direction.
+            if (
+                tname == "explore_direction"
+                and state.game_loaded
+                and state.ui_state == "overworld"
+            ):
+                req_dir = str(targs.get("direction", "Up")).strip().capitalize()
+                recent_acts = memory.get_scratchpad().get("last_actions", [])[-3:]
+                same_dir_blocked = sum(
+                    1
+                    for a in recent_acts
+                    if a.get("action") == "explore_direction"
+                    and str((a.get("args") or {}).get("direction", "")).strip().capitalize() == req_dir
+                    and "blocked_all_sides" in str(a.get("outcome", ""))
+                )
+                if same_dir_blocked >= 2:
+                    perp = ("Up", "Down") if req_dir in ("Left", "Right") else ("Right", "Left")
+                    targs["direction"] = perp[turn % 2]
+
             # Break out of hard-blocked pockets (blocked_all_sides / too_many_obstacles) in overworld.
             if (
                 state.game_loaded
