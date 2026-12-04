@@ -243,6 +243,53 @@ def encrypt_gen4_pkm(
     return bytes(header) + enc_core + enc_battle
 
 
+_COMMON_GEN4_ITEMS: dict[int, str] = {
+    1: "Master Ball",
+    2: "Ultra Ball",
+    3: "Great Ball",
+    4: "Poké Ball",
+    5: "Safari Ball",
+    6: "Net Ball",
+    7: "Dive Ball",
+    8: "Nest Ball",
+    9: "Repeat Ball",
+    10: "Timer Ball",
+    11: "Luxury Ball",
+    12: "Premier Ball",
+    13: "Dusk Ball",
+    14: "Heal Ball",
+    15: "Quick Ball",
+    17: "Potion",
+    18: "Antidote",
+    19: "Burn Heal",
+    20: "Ice Heal",
+    21: "Awakening",
+    22: "Parlyz Heal",
+    23: "Full Restore",
+    24: "Max Potion",
+    25: "Hyper Potion",
+    26: "Super Potion",
+    27: "Full Heal",
+    28: "Revive",
+    29: "Max Revive",
+    76: "Super Repel",
+    77: "Max Repel",
+    78: "Escape Rope",
+    79: "Repel",
+    428: "Explorer Kit",
+    433: "Journal",
+    444: "Town Map",
+    445: "Vs. Seeker",
+    446: "Coin Case",
+    447: "Old Rod",
+    448: "Good Rod",
+    449: "Super Rod",
+    450: "Bicycle",
+    458: "Parcel",
+    459: "Pal Pad",
+}
+
+
 def decode_badges(bitmask: int, badge_names: tuple[str, ...] = SINNOH_BADGES) -> list[str]:
     """Convert a badge bitmask into badge names."""
     return [name for idx, name in enumerate(badge_names) if bitmask & (1 << idx)]
@@ -270,6 +317,9 @@ class PearlGameState:
     dialogue_text: str = ""
     can_move: bool = True
     story_flags_count: int = 0
+    bag: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    pokedex: dict[str, Any] = field(default_factory=dict)
+    terrain: dict[str, list[list[int]]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -336,6 +386,21 @@ class PearlGameState:
         if inter:
             i_str = ", ".join(f"({it['x']},{it['y']})" for it in inter[:10])
             lines.append(f"Interactables: {i_str}")
+        if self.bag:
+            bag_parts: list[str] = []
+            for pocket, entries in self.bag.items():
+                if entries:
+                    items_s = ", ".join(f"{e['name']} x{e['qty']}" for e in entries[:6])
+                    bag_parts.append(f"{pocket}: [{items_s}]")
+            if bag_parts:
+                lines.append("Bag: " + " | ".join(bag_parts))
+        if self.pokedex and (self.pokedex.get("seen_count", 0) > 0 or self.pokedex.get("caught_count", 0) > 0):
+            caught_list = ", ".join(self.pokedex.get("caught_species", [])[:8])
+            lines.append(
+                f"Pokédex: Caught {self.pokedex.get('caught_count', 0)}"
+                + (f" ({caught_list})" if caught_list else "")
+                + f" | Seen {self.pokedex.get('seen_count', 0)}"
+            )
         if self.dialogue_text:
             lines.append(f'Dialogue: "{self.dialogue_text}"')
         if not self.can_move:
@@ -398,7 +463,13 @@ def render_local_ascii_map(
     px = int(state.overworld.get("x", 0))
     py = int(state.overworld.get("y", 0))
     visited = visited_tiles or set()
-    blocked = blocked_tiles or set()
+    blocked = set(blocked_tiles or set())
+    terrain = getattr(state, "terrain", None) or {}
+    for bx, by in terrain.get("blocked_tiles") or []:
+        blocked.add((int(bx), int(by)))
+    grass_tiles = {(int(gx), int(gy)) for gx, gy in (terrain.get("grass_tiles") or [])}
+    water_tiles = {(int(wx), int(wy)) for wx, wy in (terrain.get("water_tiles") or [])}
+    ledge_tiles = {(int(lx), int(ly)) for lx, ly in (terrain.get("ledge_tiles") or [])}
 
     warp_coords = {(int(w["x"]), int(w["y"])) for w in (state.map_events.get("warps") or [])}
     npc_coords = {(int(n["x"]), int(n["y"])) for n in (state.map_events.get("npcs") or [])}
@@ -419,13 +490,19 @@ def render_local_ascii_map(
                 ch = "I"
             elif pos in blocked:
                 ch = "#"
+            elif pos in water_tiles:
+                ch = "~"
+            elif pos in ledge_tiles:
+                ch = "_"
+            elif pos in grass_tiles:
+                ch = "g"
             elif pos in visited:
                 ch = "."
             else:
                 ch = "?"
             cells.append(ch)
         rows.append(f"y={y:>3}: " + " ".join(cells))
-    legend = "Legend: @=You W=Warp/Stairs/Door N=NPC I=Interactable #=Blocked .=Visited ?=Unexplored"
+    legend = "Legend: @=You W=Warp/Stairs/Door N=NPC I=Interactable #=Blocked g=Grass ~=Water _=Ledge .=Visited ?=Unexplored"
     return "\n".join(rows + [legend])
 
 
@@ -655,6 +732,104 @@ class PokemonPearlRAMReader:
 
         return events
 
+    def _read_bag(self, base: int) -> dict[str, list[dict[str, Any]]]:
+        """Read non-empty Bag pockets from DS RAM."""
+        p = self.profile
+        pockets_spec = (
+            ("items", getattr(p, "bag_items_offset", None), getattr(p, "bag_items_count", 0)),
+            ("key_items", getattr(p, "bag_key_items_offset", None), getattr(p, "bag_key_items_count", 0)),
+            ("medicine", getattr(p, "bag_medicine_offset", None), getattr(p, "bag_medicine_count", 0)),
+            ("pokeballs", getattr(p, "bag_pokeballs_offset", None), getattr(p, "bag_pokeballs_count", 0)),
+            ("tms_hms", getattr(p, "bag_tms_offset", None), getattr(p, "bag_tms_count", 0)),
+            ("berries", getattr(p, "bag_berries_offset", None), getattr(p, "bag_berries_count", 0)),
+            ("battle_items", getattr(p, "bag_battle_items_offset", None), getattr(p, "bag_battle_items_count", 0)),
+        )
+        bag: dict[str, list[dict[str, Any]]] = {}
+        for pname, off, count in pockets_spec:
+            if off is None or count <= 0:
+                continue
+            try:
+                raw = self._read_bytes(base + off, count * 4)
+            except Exception:
+                continue
+            entries: list[dict[str, Any]] = []
+            for i in range(count):
+                item_id, qty = struct.unpack_from("<HH", raw, i * 4)
+                if item_id == 0 or qty == 0 or item_id > 700 or qty > 999:
+                    continue
+                entries.append({
+                    "id": item_id,
+                    "name": _COMMON_GEN4_ITEMS.get(item_id, f"Item#{item_id}"),
+                    "qty": qty,
+                })
+            if entries:
+                bag[pname] = entries
+        return bag
+
+    def _read_pokedex(self, base: int) -> dict[str, Any]:
+        """Read Pokédex Caught & Seen species bitfields from DS RAM."""
+        p = self.profile
+        c_off = getattr(p, "pokedex_caught_offset", None)
+        s_off = getattr(p, "pokedex_seen_offset", None)
+        d_len = int(getattr(p, "pokedex_len", 64) or 64)
+        if c_off is None and s_off is None:
+            return {}
+        out: dict[str, Any] = {"caught_count": 0, "seen_count": 0, "caught_species": [], "seen_species": []}
+        max_species = min(493, d_len * 8)
+        for key, off in (("caught_species", c_off), ("seen_species", s_off)):
+            if off is None:
+                continue
+            try:
+                raw = self._read_bytes(base + off, d_len)
+            except Exception:
+                continue
+            species_list: list[str] = []
+            for sid in range(1, max_species + 1):
+                bit_idx = sid - 1
+                if (raw[bit_idx >> 3] >> (bit_idx & 7)) & 1:
+                    species_list.append(self._resolve_species(sid))
+            out[key] = species_list
+            out["caught_count" if key == "caught_species" else "seen_count"] = len(species_list)
+        return out
+
+    def _read_terrain_grid(self, px: int, py: int) -> dict[str, list[list[int]]]:
+        """Read 32x32 Gen 4 u16 collision/terrain chunk when `collision_grid_addr` is configured."""
+        grid_addr = getattr(self.profile, "collision_grid_addr", None)
+        if not grid_addr or not _is_valid_ds_ram_ptr(int(grid_addr)):
+            return {}
+        try:
+            raw = self._read_bytes(int(grid_addr), 2048)
+        except Exception:
+            return {}
+        chunk_x0 = (px // 32) * 32
+        chunk_y0 = (py // 32) * 32
+        blocked_tiles: list[list[int]] = []
+        grass_tiles: list[list[int]] = []
+        water_tiles: list[list[int]] = []
+        ledge_tiles: list[list[int]] = []
+        for ry in range(32):
+            for rx in range(32):
+                wx, wy = chunk_x0 + rx, chunk_y0 + ry
+                if abs(wx - px) > 7 or abs(wy - py) > 5:
+                    continue
+                val = struct.unpack_from("<H", raw, (ry * 32 + rx) * 2)[0]
+                if val & 0x8000:
+                    blocked_tiles.append([wx, wy])
+                else:
+                    beh = val & 0xFF
+                    if beh == 0x02:
+                        grass_tiles.append([wx, wy])
+                    elif 0x10 <= beh <= 0x17:
+                        water_tiles.append([wx, wy])
+                    elif 0x38 <= beh <= 0x3B:
+                        ledge_tiles.append([wx, wy])
+        return {
+            "blocked_tiles": blocked_tiles,
+            "grass_tiles": grass_tiles,
+            "water_tiles": water_tiles,
+            "ledge_tiles": ledge_tiles,
+        }
+
     def read_state(self) -> PearlGameState:
         """Read current Pokémon Pearl state from DS RAM. Never raises on uninitialized RAM."""
         p = self.profile
@@ -802,6 +977,9 @@ class PokemonPearlRAMReader:
                 can_move = True
 
             map_events = self._read_map_events(base + p.map_events_offset)
+            bag = self._read_bag(base)
+            pokedex = self._read_pokedex(base)
+            terrain = self._read_terrain_grid(x, y) if ui_state == "overworld" else {}
 
             return PearlGameState(
                 game_loaded=True,
@@ -825,6 +1003,9 @@ class PokemonPearlRAMReader:
                 dialogue_text=dialogue_text,
                 can_move=can_move,
                 story_flags_count=story_flags_count,
+                bag=bag,
+                pokedex=pokedex,
+                terrain=terrain,
             )
         except Exception:
             return PearlGameState(game_loaded=False, ui_state="title_or_intro")

@@ -121,7 +121,7 @@ class GameProfile:
     money_offset: int = 0x028C
     badges_offset: int = 0x0296
     event_flags_offset: int = 0x0FB0
-    event_flags_len: int = 64
+    event_flags_len: int = 384
     map_events_offset: int = 0x23CA0
     dialogue_ptr_offset: int = 0x29780
     task_lock_offset: int = 0x2949C
@@ -130,6 +130,26 @@ class GameProfile:
     in_battle_offset: int = 0x29C68
     enemy_pkm_ptr_offset: int = 0x29500
     enemy_pkm_struct_offset: int = 0x08
+
+    # Optional Bag, Pokédex, and Map Collision Grid offsets (calibrated on pearl_usa_rev5)
+    bag_items_offset: int | None = 0x0834
+    bag_items_count: int = 165
+    bag_key_items_offset: int | None = 0x0ACC
+    bag_key_items_count: int = 50
+    bag_tms_offset: int | None = 0x0B94
+    bag_tms_count: int = 100
+    bag_medicine_offset: int | None = 0x0D54
+    bag_medicine_count: int = 40
+    bag_berries_offset: int | None = 0x0DF4
+    bag_berries_count: int = 64
+    bag_pokeballs_offset: int | None = 0x0EF4
+    bag_pokeballs_count: int = 15
+    bag_battle_items_offset: int | None = 0x0F30
+    bag_battle_items_count: int = 30
+    pokedex_caught_offset: int | None = 0x14F4
+    pokedex_seen_offset: int | None = 0x1534
+    pokedex_len: int = 64
+    collision_grid_addr: int | None = None
 
     @classmethod
     def from_json(cls, path: str | Path) -> GameProfile:
@@ -160,6 +180,24 @@ class GameProfile:
             "in_battle_offset",
             "enemy_pkm_ptr_offset",
             "enemy_pkm_struct_offset",
+            "bag_items_offset",
+            "bag_items_count",
+            "bag_key_items_offset",
+            "bag_key_items_count",
+            "bag_tms_offset",
+            "bag_tms_count",
+            "bag_medicine_offset",
+            "bag_medicine_count",
+            "bag_berries_offset",
+            "bag_berries_count",
+            "bag_pokeballs_offset",
+            "bag_pokeballs_count",
+            "bag_battle_items_offset",
+            "bag_battle_items_count",
+            "pokedex_caught_offset",
+            "pokedex_seen_offset",
+            "pokedex_len",
+            "collision_grid_addr",
         }
         for k, v in data.items():
             if not hasattr(cls, k):

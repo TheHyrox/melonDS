@@ -1662,6 +1662,56 @@ def test_swarm_diversity_and_border_logging() -> None:
     print("[PASS] Swarm worker diversity, shared frontier & border logging test")
 
 
+def test_bag_pokedex_and_terrain_grid_ram() -> None:
+    mcp = FakeMCPClient()
+    base = 0x02200000
+    prof = PearlMemoryProfile(collision_grid_addr=0x02280000)
+    mcp.write_u32(prof.base_ptr_addr, base)
+    mcp.write_u16(base + prof.map_id_offset, 342)
+    mcp.write_u16(base + prof.x_offset, 111)
+    mcp.write_u16(base + prof.y_offset, 862)
+    mcp.write_u32(base + prof.money_offset, 3000)
+
+    # Event flags at 0x1000 (within 384-byte window 0x0FB0..0x1130)
+    mcp.write_ram(base + 0x1000, b"\x0F")
+
+    # Bag: Poke Ball x5 at pokeballs pocket, Potion x2 at medicine pocket
+    mcp.write_ram(base + prof.bag_pokeballs_offset, struct.pack("<HH", 4, 5))
+    mcp.write_ram(base + prof.bag_medicine_offset, struct.pack("<HH", 17, 2))
+
+    # Pokedex: Chimchar (#390) caught & seen, Starly (#396) seen
+    caught_buf = bytearray(64)
+    caught_buf[(390 - 1) >> 3] |= 1 << ((390 - 1) & 7)
+    seen_buf = bytearray(caught_buf)
+    seen_buf[(396 - 1) >> 3] |= 1 << ((396 - 1) & 7)
+    mcp.write_ram(base + prof.pokedex_caught_offset, bytes(caught_buf))
+    mcp.write_ram(base + prof.pokedex_seen_offset, bytes(seen_buf))
+
+    # Terrain 32x32 u16 grid: (110, 862) blocked (0x8000), (112, 862) grass (0x0002)
+    grid = bytearray(2048)
+    rx_blk, ry_blk = 110 % 32, 862 % 32
+    rx_grs, ry_grs = 112 % 32, 862 % 32
+    struct.pack_into("<H", grid, (ry_blk * 32 + rx_blk) * 2, 0x8000)
+    struct.pack_into("<H", grid, (ry_grs * 32 + rx_grs) * 2, 0x0002)
+    mcp.write_ram(0x02280000, bytes(grid))
+
+    lib = GameLibrary()
+    reader = PokemonPearlRAMReader(mcp, library=lib, profile=prof)
+    st = reader.read_state()
+    assert st.story_flags_count == 4, f"Expected 4 story flags, got {st.story_flags_count}"
+    assert st.bag["pokeballs"] == [{"id": 4, "name": "Poké Ball", "qty": 5}]
+    assert st.bag["medicine"] == [{"id": 17, "name": "Potion", "qty": 2}]
+    assert st.pokedex["caught_count"] == 1 and st.pokedex["caught_species"] == ["Chimchar"]
+    assert st.pokedex["seen_count"] == 2 and st.pokedex["seen_species"] == ["Chimchar", "Starly"]
+    assert [110, 862] in st.terrain["blocked_tiles"]
+    assert [112, 862] in st.terrain["grass_tiles"]
+    summary = st.to_summary()
+    assert "Poké Ball x5" in summary and "Caught 1 (Chimchar)" in summary
+    ascii_map = render_local_ascii_map(st, radius_x=2, radius_y=1)
+    assert "#" in ascii_map and "g" in ascii_map
+    print("[PASS] Bag, Pokedex, event_flags_len & Terrain grid RAM-2-JSON test")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -1680,6 +1730,7 @@ def main() -> int:
     test_fast_explorer_loop_escapes()
     test_oscillation_npc_cooldown_and_battle_tap_escape()
     test_swarm_diversity_and_border_logging()
+    test_bag_pokedex_and_terrain_grid_ram()
     return 0
 
 
