@@ -195,9 +195,10 @@ class FastExplorerWorker:
                 cur_pos = (int(state.overworld["map_id"]), int(state.overworld["x"]), int(state.overworld["y"]))
                 if self._battle_overworld_pos is None:
                     self._battle_overworld_pos = cur_pos
-                elif cur_pos != self._battle_overworld_pos and self._battle_turns >= 2:
+                if cur_pos != self._battle_overworld_pos and self._battle_turns >= 2:
                     # Overworld coordinates moved while ui_state stayed "battle" -> stale in_battle RAM flag.
                     self._stale_battle_detected = True
+                    self.ram._stale_battle_override = True
                     return "stale_battle_overworld"
             party = getattr(state, "party", None) or []
             if (
@@ -226,6 +227,7 @@ class FastExplorerWorker:
                             cur_pos = (int(state.overworld["map_id"]), int(state.overworld["x"]), int(state.overworld["y"]))
                             if probed_pos != cur_pos:
                                 self._stale_battle_detected = True
+                                self.ram._stale_battle_override = True
                                 return "stale_battle_overworld"
                     except Exception:
                         pass
@@ -500,6 +502,8 @@ class FastExplorerWorker:
         elif state.ui_state == "battle" and not self._stale_battle_detected:
             outcome = self._step_battle(state, turn=turn)
             if outcome == "stale_battle_overworld" and state.game_loaded and "map_id" in state.overworld:
+                self.ram._stale_battle_override = True
+                state = self.ram.read_state()
                 action_name, outcome = self._step_overworld(state, turn, tick)
             else:
                 action_name = "battle_step"

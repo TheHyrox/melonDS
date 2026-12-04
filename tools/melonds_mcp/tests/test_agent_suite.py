@@ -1356,6 +1356,46 @@ def test_cutscene_lock_escape() -> None:
     print("[PASS] Cutscene-lock ping-pong auto-escape regression test")
 
 
+def test_stale_battle_probe_recovery() -> None:
+    from library import GameLibrary
+    from pokemon_pearl_ram import PearlMemoryProfile, PokemonPearlRAMReader, encrypt_gen4_pkm
+
+    mock = FakeMCPClient()
+    prof = PearlMemoryProfile()
+    base = 0x02200000
+    mock.write_u32(prof.base_ptr_addr, base)
+    mock.write_u16(base + prof.map_id_offset, 342)
+    mock.write_s16(base + prof.x_offset, 118)
+    mock.write_s16(base + prof.y_offset, 852)
+
+    # Simulate stale in_battle_raw=4 with defeated opponent (hp=0, max_hp=13)
+    mock.write_u8(base + prof.in_battle_offset, 4)
+    opp_ptr = 0x02250000
+    mock.write_u32(base + prof.enemy_pkm_ptr_offset, opp_ptr)
+    opp_raw = encrypt_gen4_pkm(pid=0x22222222, species_id=396, level=2, hp=0, max_hp=13)
+    mock.write_ram(opp_ptr + prof.enemy_pkm_struct_offset, opp_raw)
+
+    def _on_inject(args: dict[str, Any]) -> None:
+        if "Down" in (args.get("buttons") or []):
+            mock.write_s16(base + prof.y_offset, 853)
+
+    mock.on_inject = _on_inject
+    ram = PokemonPearlRAMReader(mock, library=GameLibrary(), profile=prof)
+    st1 = ram.read_state()
+    assert st1.ui_state == "battle"
+
+    assert ram.probe_stale_battle() is True
+    st2 = ram.read_state()
+    assert st2.ui_state == "overworld" and st2.can_move is True
+
+    # New battle with opp hp > 0 clears the stale override automatically
+    opp_live = encrypt_gen4_pkm(pid=0x33333333, species_id=396, level=3, hp=15, max_hp=15)
+    mock.write_ram(opp_ptr + prof.enemy_pkm_struct_offset, opp_live)
+    st3 = ram.read_state()
+    assert st3.ui_state == "battle"
+    print("[PASS] Stale-battle overworld probe & automatic override reset test")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -1370,6 +1410,7 @@ def main() -> int:
     test_training_exporter()
     test_llm_clients_and_colab_kit()
     test_cutscene_lock_escape()
+    test_stale_battle_probe_recovery()
     return 0
 
 

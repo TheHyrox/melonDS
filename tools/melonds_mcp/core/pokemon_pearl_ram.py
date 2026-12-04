@@ -508,6 +508,38 @@ class PokemonPearlRAMReader:
         self.mcp = mcp_client
         self.library = library
         self.profile = profile or PearlMemoryProfile()
+        self._stale_battle_override: bool = False
+
+    def probe_stale_battle(self) -> bool:
+        """Probe whether the emulator is actually in the overworld despite a stale in_battle RAM flag."""
+        before = self.read_state()
+        if not before.game_loaded or before.ui_state != "battle":
+            return False
+        opp = (before.battle or {}).get("opponent")
+        if opp is not None and int(opp.get("hp", 0)) > 0:
+            return False
+        pos_before = (
+            before.overworld.get("map_id"),
+            before.overworld.get("x"),
+            before.overworld.get("y"),
+        )
+        for btn in ("Down", "Right"):
+            try:
+                self.mcp.call_tool("inject_input", {"buttons": [btn], "mode": "press", "frames": 14})
+                self.mcp.call_tool("step_frames", {"frames": 16})
+            except Exception:
+                pass
+            after = self.read_state()
+            if after.game_loaded:
+                pos_after = (
+                    after.overworld.get("map_id"),
+                    after.overworld.get("x"),
+                    after.overworld.get("y"),
+                )
+                if pos_after != pos_before:
+                    self._stale_battle_override = True
+                    return True
+        return False
 
     def _read_bytes(self, address: int, length: int, domain: str = "arm9") -> bytes:
         res = self.mcp.call_tool(
@@ -704,9 +736,19 @@ class PokemonPearlRAMReader:
                 except Exception:
                     pass
 
-            # Note: value 4 has been observed in Twinleaf Town overworld (map 411) when no battle is active.
-            in_battle = in_battle_raw in (1, 2, 3) or (
-                in_battle_raw == 4 and opp is not None and int(opp.get("max_hp", 0)) > 0
+            # Note: value 4 has been observed in Twinleaf Town overworld (map 411) when no battle is active,
+            # and in_battle_raw can remain non-zero with opp.hp == 0 after a battle ends.
+            if opp is not None and int(opp.get("hp", 0)) > 0:
+                self._stale_battle_override = False
+            elif in_battle_raw == 0:
+                self._stale_battle_override = False
+
+            in_battle = (
+                not self._stale_battle_override
+                and (
+                    in_battle_raw in (1, 2, 3)
+                    or (in_battle_raw == 4 and opp is not None and int(opp.get("max_hp", 0)) > 0)
+                )
             )
             battle_info: dict[str, Any] = {"active": in_battle}
             if in_battle:

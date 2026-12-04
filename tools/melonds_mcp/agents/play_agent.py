@@ -404,7 +404,11 @@ def dispatch_agent_tool(
         memory.export_markdown()
         return {"saved": True, "id": fact_id}
     if name == "analyze_battle":
-        return BattleAnalyzer(library).analyze_battle(state)
+        ab = BattleAnalyzer(library).analyze_battle(state)
+        opp_b = (state.battle or {}).get("opponent") if state.battle else None
+        if opp_b is not None and int(opp_b.get("hp", 0)) == 0:
+            ab["note"] = "Opponent already has 0 HP. Press A to advance text or move if battle ended; do not call analyze_battle again."
+        return ab
     if name == "switch_pokemon":
         return macros.switch_pokemon(int(args.get("slot", 2)))
     raise ValueError(f"Unknown agent tool: {name}")
@@ -894,6 +898,10 @@ def run_single_turn(
 ) -> dict[str, Any]:
     """Execute one complete Perceive -> Watchdog -> (Reflect) -> Think -> Act -> Record turn."""
     state = ram_reader.read_state()
+    if state.game_loaded and state.ui_state == "battle" and watchdog.turns_since_progress >= 4:
+        opp_now = (state.battle or {}).get("opponent")
+        if (opp_now is None or int(opp_now.get("hp", 0)) == 0) and ram_reader.probe_stale_battle():
+            state = ram_reader.read_state()
     tick = watchdog.on_turn(turn, state)
     if state.ui_state == "emulator_unavailable":
         macros.wait_seconds(0.5)
