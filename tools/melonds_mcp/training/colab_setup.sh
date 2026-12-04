@@ -15,6 +15,13 @@ if [[ -n "${DRIVE_BIN_DIR}" && -f "${DRIVE_BIN_DIR}/melonDS" ]]; then
   echo "[colab_setup] Restoring cached melonDS binary from ${DRIVE_BIN_DIR}/melonDS"
   cp "${DRIVE_BIN_DIR}/melonDS" "${MELONDS_BIN}"
   chmod +x "${MELONDS_BIN}"
+  if ldd "${MELONDS_BIN}" 2>/dev/null | grep -q "not found"; then
+    echo "[colab_setup] Installing runtime shared libraries for cached melonDS..."
+    sudo apt-get update -qq
+    sudo apt-get install -y -qq \
+      libqt6widgets6 libqt6multimedia6 libqt6openglwidgets6 libqt6network6 \
+      libsdl2-2.0-0 libarchive13 libzstd1 libfaad2 libenet7
+  fi
 fi
 
 if [[ ! -x "${MELONDS_BIN}" ]]; then
@@ -45,6 +52,12 @@ if [[ ! -x "${MELONDS_BIN}" ]]; then
     cp "${MELONDS_BIN}" "${DRIVE_BIN_DIR}/melonDS"
     echo "[colab_setup] Cached melonDS binary to ${DRIVE_BIN_DIR}/melonDS"
   fi
+fi
+
+if ! command -v zstd >/dev/null 2>&1; then
+  echo "[colab_setup] Installing zstd for Ollama extraction..."
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq zstd
 fi
 
 if ! command -v ollama >/dev/null 2>&1; then
