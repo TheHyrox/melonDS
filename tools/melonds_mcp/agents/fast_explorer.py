@@ -456,9 +456,12 @@ class FastExplorerWorker:
             ]
             if candidates:
                 recent_back = (turn - self._last_warp_turn) < 20 and self._last_warp_from_map is not None
+                hard_back_cooldown = (turn - self._last_warp_turn) < 12 and self._last_warp_from_map is not None
                 non_back = [w for w in candidates if not (recent_back and int(w["dest_map_id"]) == self._last_warp_from_map)]
-                # Do not bounce right back through the only exit unless we've been stuck for a long time.
-                pool = non_back if non_back else (candidates if (not recent_back or tick.turns_since_progress >= 25) else [])
+                # Never bounce right back through the only exit within 12 turns, even if turns_since_progress >= 25.
+                pool = non_back if non_back else (
+                    candidates if (not hard_back_cooldown and (not recent_back or tick.turns_since_progress >= 25)) else []
+                )
                 if pool:
                     # Prefer warps leading to larger/outdoor maps (e.g. Twinleaf Town) over dead-end rooms.
                     pool.sort(key=lambda w: len(self.memory.get_visited_tiles(int(w["dest_map_id"]))), reverse=True)

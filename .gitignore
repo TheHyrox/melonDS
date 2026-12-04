@@ -28,8 +28,8 @@ freebios/build/
 reports/pearl_agent/agent_memory.sqlite
 reports/pearl_agent/knowledge_base.md
 tools/melonds_mcp/README.md
-**/__pycache__/
 *.py[cod]
 Pokemon - Pearl Version (USA) (Rev 5).nds
 Pokemon - Pearl Version (USA) (Rev 5).sav
 reports
+tools/melonds_mcp/*/__pycache__/*

@@ -1467,12 +1467,36 @@ def test_fast_explorer_loop_escapes() -> None:
 
             stub_macros = _StubMacros()
             worker.macros = stub_macros  # type: ignore[assignment]
-            tick = type("Tick", (), {"turns_since_progress": 10, "progress_score": 100.0})()
+            # Even when turns_since_progress >= 25, hard 12-turn cooldown prevents immediate bounce-back.
+            tick = type("Tick", (), {"turns_since_progress": 30, "progress_score": 100.0})()
             worker._step_overworld(ov_state, turn=15, tick=tick)
             first_nav = stub_macros.nav_targets[0]
             assert (413, first_nav[0], first_nav[1]) in worker._avoid_nav_until
             worker._step_overworld(ov_state, turn=16, tick=tick)
             assert stub_macros.nav_targets[1] != first_nav, "Should not re-pick cooled-down nav target"
+
+            # Verify play_agent.run_single_turn auto-rolls back when stuck >= 30 turns on blocked/obstacle failures.
+            from play_agent import run_single_turn
+
+            for pt in range(1, 11):
+                mem.record_action(pt, "explore_direction", {"direction": "Left"}, 'explore_direction={"stopped_reason":"blocked_all_sides"}')
+            wd.on_turn(1, ov_state)
+            wd.best_score = 9999.0
+            wd.turns_since_progress = 30
+            rb_info = run_single_turn(
+                turn=35,
+                ram_reader=fake_ram,
+                macros=stub_macros,
+                library=lib,
+                memory=mem,
+                watchdog=wd,
+                ollama=None,
+                mcp=mock,
+                model="dummy",
+                native_tools=True,
+                use_screenshot=False,
+            )
+            assert str(rb_info["outcome"]).startswith("stuck_rollback:"), f"Expected stuck_rollback, got {rb_info['outcome']}"
         finally:
             mem.close()
     print("[PASS] FastExplorer cutscene/warp-pingpong escape regression test")

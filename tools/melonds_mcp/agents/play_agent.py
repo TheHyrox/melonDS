@@ -918,6 +918,56 @@ def run_single_turn(
     log_dialogue_if_present(state, memory, turn)
     _record_overworld_warps(state, memory)
 
+    # Auto-rollback if trapped for >= 30 turns with repeated blocked/obstacle/cutscene failures.
+    if watchdog.turns_since_progress >= 30:
+        last_actions = memory.get_scratchpad().get("last_actions") or []
+        recent_10 = last_actions[-10:]
+        recent_5 = last_actions[-5:]
+        _stuck_markers = ("blocked_all_sides", "too_many_obstacles", "no_path_found", "not_in_overworld:cutscene_or_locked")
+        if (
+            len(recent_5) >= 5
+            and not any(a.get("action") == "load_state" for a in recent_10)
+            and all(any(m in str(a.get("outcome", "")) for m in _stuck_markers) for a in recent_5)
+        ):
+            sdir = getattr(watchdog, "savestate_dir", None)
+            if sdir and Path(sdir).is_dir():
+                rings = sorted(Path(sdir).glob("ring_*.ml1"), key=lambda p: p.stat().st_mtime, reverse=True)
+                if rings:
+                    ring_path = rings[(turn // 10) % len(rings)]
+                    try:
+                        rb_res = mcp.call_tool("load_state", {"path": str(ring_path)})
+                        if not rb_res.get("isError"):
+                            if hasattr(watchdog, "on_rollback"):
+                                watchdog.on_rollback()
+                            rb_out = f"stuck_rollback:{ring_path.name}"
+                            memory.record_action(turn, "load_state", {"path": str(ring_path)}, rb_out)
+                            cur_map = state.overworld.get("map_id") if state.game_loaded else None
+                            cur_x = state.overworld.get("x") if state.game_loaded else None
+                            cur_y = state.overworld.get("y") if state.game_loaded else None
+                            memory.record_turn(
+                                turn=turn,
+                                map_id=cur_map,
+                                x=cur_x,
+                                y=cur_y,
+                                ui_state=state.ui_state,
+                                progress_score=tick.progress_score,
+                                action_name="load_state",
+                                action_args={"path": str(ring_path)},
+                                outcome=rb_out,
+                            )
+                            return {
+                                "turn": turn,
+                                "ui_state": state.ui_state,
+                                "progress_score": tick.progress_score,
+                                "turns_since_progress": watchdog.turns_since_progress,
+                                "stuck_alert": True,
+                                "reflection": None,
+                                "actions": [{"name": "load_state", "arguments": {"path": str(ring_path)}}],
+                                "outcome": rb_out,
+                            }
+                    except Exception:
+                        pass
+
     reflection_result = None
     if tick.reflection_trigger:
         reflection_result = run_reflection(
