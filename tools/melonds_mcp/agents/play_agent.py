@@ -1088,6 +1088,59 @@ def run_single_turn(
         for call in parsed_calls[:3]:
             tname = call["name"]
             targs = dict(call.get("arguments") or {})
+            # Break out of repeated dead tap_screen loops in battle (e.g., tapping Move 1 while text is waiting).
+            if (
+                tname == "tap_screen"
+                and state.game_loaded
+                and state.ui_state == "battle"
+                and watchdog.stuck_action_streak >= 2
+            ):
+                recent_acts = memory.get_scratchpad().get("last_actions", [])[-3:]
+                same_tap_hits = sum(
+                    1
+                    for a in recent_acts
+                    if a.get("action") == "tap_screen"
+                    and (a.get("args") or {}).get("x") == targs.get("x")
+                    and (a.get("args") or {}).get("y") == targs.get("y")
+                )
+                if same_tap_hits >= 2:
+                    tname = "press_sequence"
+                    targs = {"buttons": ["B", "A", "A"], "hold_frames": 4}
+
+            # Break out of hard-blocked pockets (blocked_all_sides / too_many_obstacles) in overworld.
+            if (
+                state.game_loaded
+                and state.ui_state == "overworld"
+                and watchdog.same_pos_streak >= 6
+            ):
+                recent_acts = memory.get_scratchpad().get("last_actions", [])[-6:]
+                hard_block_hits = sum(
+                    1
+                    for a in recent_acts
+                    if any(b in str(a.get("outcome", "")) for b in ("blocked_all_sides", "too_many_obstacles"))
+                )
+                if hard_block_hits >= 2:
+                    rolled_back = False
+                    if watchdog.same_pos_streak >= 16:
+                        sdir = getattr(watchdog, "savestate_dir", None)
+                        if sdir and Path(sdir).is_dir():
+                            rings = sorted(Path(sdir).glob("ring_*.ml1"), key=lambda p: p.stat().st_mtime, reverse=True)
+                            if rings:
+                                try:
+                                    rb_res = mcp.call_tool("load_state", {"path": str(rings[0])})
+                                    if not rb_res.get("isError"):
+                                        watchdog.on_rollback()
+                                        outcomes.append(f"rollback={rings[0].name}")
+                                        last_action_name = "load_state"
+                                        last_action_args = {"path": str(rings[0])}
+                                        rolled_back = True
+                                except Exception:
+                                    pass
+                    if rolled_back:
+                        break
+                    tname = "press_sequence"
+                    targs = {"buttons": ["B", "B", "A"], "hold_frames": 4}
+
             # Break out of cutscene_or_locked ping-pong loops on repeated enter_warp/navigate_to
             if (
                 tname in ("enter_warp", "navigate_to")
@@ -1117,33 +1170,43 @@ def run_single_turn(
                     tname = "explore_direction"
                     targs = {"direction": esc_dir, "max_steps": 16, "run": True}
 
-            # Auto-escape missing coords on navigate_to/enter_warp immediately, or repeated blocked moves when stuck.
+            # Auto-escape missing coords on navigate_to/enter_warp immediately, or repeated blocked/oscillating moves.
             missing_coords = tname in ("navigate_to", "enter_warp") and (
                 targs.get("x") is None or targs.get("y") is None
             )
+            osc_streak = int(getattr(watchdog, "oscillation_streak", 0))
+            talk_repeat = False
+            if tname == "talk_npc" and state.game_loaded and state.ui_state == "overworld":
+                recent_talks = memory.get_scratchpad().get("last_actions", [])[-4:]
+                talk_repeat = sum(
+                    1
+                    for a in recent_talks
+                    if a.get("action") == "talk_npc"
+                    and (a.get("args") or {}).get("npc_id") == targs.get("npc_id")
+                ) >= 2
             if (
-                tname in ("move_steps", "navigate_to", "enter_warp")
+                tname in ("move_steps", "navigate_to", "enter_warp", "talk_npc")
                 and state.game_loaded
                 and state.ui_state == "overworld"
-                and (missing_coords or watchdog.same_pos_streak >= 2)
+                and (missing_coords or talk_repeat or watchdog.same_pos_streak >= 2 or osc_streak >= 4)
             ):
                 from action_macros import VALID_DIRECTIONS, _canonical_direction
                 from fast_explorer import _find_nearest_frontier
                 try:
                     cur_mid = int(state.overworld["map_id"])
                     px, py = int(state.overworld["x"]), int(state.overworld["y"])
-                    should_escape = missing_coords
+                    should_escape = missing_coords or talk_repeat
                     if not should_escape and tname == "move_steps":
                         dname = _canonical_direction(str(targs.get("direction", "Down")))
                         dx, dy = VALID_DIRECTIONS[dname]
                         should_escape = (px + dx, py + dy) in memory.get_blocked_tiles(cur_mid)
-                    elif tname == "navigate_to":
+                    elif not should_escape and tname == "navigate_to":
                         tx, ty = targs.get("x"), targs.get("y")
                         if tx is None or ty is None or abs(int(tx) - px) + abs(int(ty) - py) > 80:
                             should_escape = True
-                        elif watchdog.same_pos_streak >= 4:
+                        elif watchdog.same_pos_streak >= 4 or osc_streak >= 4:
                             should_escape = True
-                    elif tname == "enter_warp":
+                    elif not should_escape and tname == "enter_warp":
                         if targs.get("x") is None or targs.get("y") is None:
                             should_escape = True
                         elif watchdog.same_pos_streak >= 4:

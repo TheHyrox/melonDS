@@ -1502,6 +1502,128 @@ def test_fast_explorer_loop_escapes() -> None:
     print("[PASS] FastExplorer cutscene/warp-pingpong escape regression test")
 
 
+def test_oscillation_npc_cooldown_and_battle_tap_escape() -> None:
+    from fast_explorer import FastExplorerWorker
+    from pokemon_pearl_ram import PearlGameState
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mem = MemoryStore(Path(tmp) / "mem.sqlite", worker_id="test_osc")
+        lib = GameLibrary(memory_store=mem)
+        mock = FakeMCPClient()
+        wd = ProgressWatchdog(mock, mem, savestate_dir=Path(tmp) / "ss", savestate_interval_sec=0)
+        try:
+            # 1. Watchdog 2-tile oscillation detection
+            for t in range(1, 8):
+                x = 112 if (t % 2 == 1) else 113
+                st = PearlGameState(
+                    game_loaded=True,
+                    ui_state="overworld",
+                    overworld={"map_id": 342, "map_name": "Route 202", "x": x, "y": 855, "badges": []},
+                    can_move=True,
+                )
+                wd.on_turn(t, st)
+            assert wd.oscillation_streak >= 2, f"Expected oscillation_streak >= 2, got {wd.oscillation_streak}"
+
+            # 2. FastExplorer escalating NPC cooldown & post-rollback skip
+            class _StubMacros:
+                def __init__(self) -> None:
+                    self.seqs: list[list[str]] = []
+                    self.roams: list[str] = []
+
+                def navigate_to(self, x: int, y: int, max_steps: int = 12, run: bool = False, turn_num: int = 0) -> dict[str, Any]:
+                    return {"arrived": True, "steps_taken": 1, "reason": "arrived"}
+
+                def press_sequence(self, buttons: list[str], hold_frames: int = 4, delay_frames: int = 6) -> dict[str, Any]:
+                    self.seqs.append(list(buttons))
+                    return {"pressed": buttons}
+
+                def move_steps(self, direction: str, count: int = 6, run: bool = True, turn_num: int = 0) -> dict[str, Any]:
+                    self.roams.append(direction)
+                    return {"stopped_reason": "completed"}
+
+            ov = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 342, "map_name": "Route 202", "x": 122, "y": 854, "badges": []},
+                map_events={"npcs": [{"id": 0, "x": 123, "y": 854}], "warps": []},
+                can_move=True,
+                story_flags_count=5,
+            )
+
+            class _StubRam:
+                def read_state(self) -> PearlGameState:
+                    return ov
+
+            macros = _StubMacros()
+            worker = FastExplorerWorker(mock, _StubRam(), macros, lib, mem, wd, rng_seed=1)
+            tick = type("Tick", (), {"turns_since_progress": 0, "progress_score": 100.0})()
+            act, out = worker._step_overworld(ov, turn=10, tick=tick)
+            assert act == "talk_npc", f"Expected talk_npc, got {act}"
+            assert worker._npc_cooldown_until[(342, 0)] >= 130, "Expected >=120-turn NPC cooldown when story flags don't advance"
+
+            # During post-rollback roam, _try_talk_to_npc must be skipped
+            worker._npc_cooldown_until.clear()
+            worker._post_rollback_roam_turns = 5
+            act2, _ = worker._step_overworld(ov, turn=20, tick=tick)
+            assert act2 == "move_steps", f"Expected move_steps during post-rollback roam, got {act2}"
+
+            # 3. play_agent battle repeated tap_screen escape
+            class _StubOllama:
+                def chat(self, **kwargs: Any) -> dict[str, Any]:
+                    return {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{"function": {"name": "tap_screen", "arguments": {"x": 68, "y": 66}}}],
+                        }
+                    }
+
+            battle_state = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                overworld={"map_id": 342, "map_name": "Route 202", "x": 122, "y": 854, "badges": []},
+                battle={"active": True, "opponent": {"species": "Bidoof", "level": 3, "hp": 12, "max_hp": 12, "status": "OK"}, "moves": []},
+                can_move=False,
+            )
+
+            class _BattleRam:
+                profile = None
+
+                def read_state(self) -> PearlGameState:
+                    return battle_state
+
+            class _BattleMacros(_StubMacros):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.taps: list[tuple[int, int]] = []
+
+                def tap_screen(self, x: int, y: int, hold_frames: int = 6) -> dict[str, Any]:
+                    self.taps.append((x, y))
+                    return {"tapped": {"x": x, "y": y}}
+
+            b_macros = _BattleMacros()
+            mem.record_action(1, "tap_screen", {"x": 68, "y": 66}, "ok")
+            mem.record_action(2, "tap_screen", {"x": 68, "y": 66}, "ok")
+            wd.on_turn(1, battle_state)
+            wd.on_turn(2, battle_state)
+            info = run_single_turn(
+                turn=3,
+                ram_reader=_BattleRam(),
+                macros=b_macros,
+                library=lib,
+                memory=mem,
+                watchdog=wd,
+                ollama=_StubOllama(),
+                mcp=mock,
+                model="dummy",
+                native_tools=True,
+                use_screenshot=False,
+            )
+            assert b_macros.seqs and b_macros.seqs[-1] == ["B", "A", "A"], f"Expected battle tap escape to press B/A/A, got {info}"
+        finally:
+            mem.close()
+    print("[PASS] Oscillation, NPC cooldown, and battle tap escape regression test")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -1518,6 +1640,7 @@ def main() -> int:
     test_cutscene_lock_escape()
     test_stale_battle_probe_recovery()
     test_fast_explorer_loop_escapes()
+    test_oscillation_npc_cooldown_and_battle_tap_escape()
     return 0
 
 

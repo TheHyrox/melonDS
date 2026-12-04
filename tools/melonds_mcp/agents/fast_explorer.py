@@ -91,6 +91,7 @@ class FastExplorerWorker:
         self._failed_warps_until: dict[tuple[int, int, int], int] = {}
         self._avoid_nav_until: dict[tuple[int, int, int], int] = {}
         self._npc_cooldown_until: dict[tuple[int, int], int] = {}
+        self._npc_no_progress_count: dict[tuple[int, int], int] = {}
         self._prev_stable_map_id: int | None = None
         self._last_overworld_map_id: int | None = None
         self._last_warp_from_map: int | None = None
@@ -105,6 +106,7 @@ class FastExplorerWorker:
         self._switch_attempts: int = 0
         self._last_rollback_turn: int = -1000
         self._rollback_count: int = 0
+        self._last_rollback_ring_name: str | None = None
         self._consec_rollbacks_no_progress: int = 0
         self._last_rollback_best_score: float = -1.0
         self._post_rollback_roam_turns: int = 0
@@ -167,12 +169,15 @@ class FastExplorerWorker:
                 return None
         start_idx = self._rollback_count % len(rings)
         ordered_rings = rings[start_idx:] + rings[:start_idx]
+        if len(ordered_rings) > 1 and ordered_rings[0].name == self._last_rollback_ring_name:
+            ordered_rings = ordered_rings[1:] + ordered_rings[:1]
         for ring_path in ordered_rings:
             try:
                 res = self.mcp.call_tool("load_state", {"path": str(ring_path)})
                 if not res.get("isError"):
                     self._last_rollback_turn = turn
                     self._rollback_count += 1
+                    self._last_rollback_ring_name = ring_path.name
                     self._consec_rollbacks_no_progress += 1
                     self._last_rollback_best_score = cur_best
                     self._post_rollback_roam_turns = 15
@@ -337,13 +342,13 @@ class FastExplorerWorker:
             self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
             return f"battle_run(t={self._battle_turns},attempt={self._run_attempts})"
 
-        if self._battle_stagnant_turns >= 4:
-            # Clear any dialogue box or sub-menu (Bag/Party/Move-target) before attacking.
-            if self._battle_stagnant_turns % 2 == 1:
+        if self._battle_stagnant_turns >= 2:
+            # Clear any dialogue box or sub-menu (Bag/Party/Move-target) before tapping FIGHT.
+            if self._battle_stagnant_turns >= 4 and self._battle_stagnant_turns % 2 == 1:
                 self.macros.tap_screen(236, 172, hold_frames=6)
                 self.macros._sleep_frames(12)
             self.macros.press_sequence(["B", "B", "A", "A"], hold_frames=4, delay_frames=6)
-            self.macros._sleep_frames(12)
+            self.macros._sleep_frames(15)
 
         if opp and float(best_mv.get("multiplier", 1.0)) != 1.0:
             key = (best_mv["type"], opp["species"])
@@ -355,9 +360,10 @@ class FastExplorerWorker:
                     source=f"worker:{self.memory.worker_id}",
                 )
 
-        # Tap FIGHT (128, 96), wait 25 frames for move menu animation, tap best move slot, advance text
+        # Tap FIGHT (128, 96), wait for move menu animation, tap best move slot, advance text
+        menu_wait = 30 if self._battle_stagnant_turns >= 3 else 25
         self.macros.tap_screen(128, 96, hold_frames=6)
-        self.macros._sleep_frames(25)
+        self.macros._sleep_frames(menu_wait)
         self.macros.tap_screen(int(best_mv["touch_x"]), int(best_mv["touch_y"]), hold_frames=6)
         self.macros._sleep_frames(15)
         self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
@@ -401,16 +407,21 @@ class FastExplorerWorker:
                     self._npc_cooldown_until[(map_id, nid)] = turn + 15
                     continue
 
-            self._npc_cooldown_until[(map_id, nid)] = turn + 30
             self.macros.press_sequence([face_dir, "A", "A", "A"], hold_frames=4, delay_frames=6)
             after = self.ram.read_state()
             if after.game_loaded and after.story_flags_count > state.story_flags_count:
+                self._npc_no_progress_count[(map_id, nid)] = 0
+                self._npc_cooldown_until[(map_id, nid)] = turn + 90
                 self.memory.add_knowledge(
                     topic="story",
                     fact=f"Talked to NPC #{nid} in {state.overworld.get('map_name')} (Map {map_id}) @ ({nx},{ny}) and advanced story flags.",
                     map_id=map_id,
                     source=f"worker:{self.memory.worker_id}",
                 )
+            else:
+                cnt = self._npc_no_progress_count.get((map_id, nid), 0) + 1
+                self._npc_no_progress_count[(map_id, nid)] = cnt
+                self._npc_cooldown_until[(map_id, nid)] = turn + min(600, 120 * (2 ** min(3, cnt - 1)))
             return True, f"talk_npc(#{nid}@{nx},{ny})"
         return False, ""
 
@@ -482,7 +493,7 @@ class FastExplorerWorker:
             else:
                 self._failed_warps_until[(map_id, warp_target[0], warp_target[1])] = turn + 10
 
-        if not executed:
+        if not executed and self._post_rollback_roam_turns <= 0:
             talked, talk_out = self._try_talk_to_npc(state, turn, blocked)
             if talked:
                 action_name = "talk_npc"

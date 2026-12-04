@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,7 @@ class ProgressWatchdog:
         self.repeat_tile_streak: int = 0
         self.stuck_action_streak: int = 0
         self.same_pos_streak: int = 0
+        self.oscillation_streak: int = 0
         self.ring_idx: int = 0
         self.last_savestate_time: float = 0.0
         self._checkpoint_dir = (
@@ -65,6 +67,7 @@ class ProgressWatchdog:
         self._prev_in_battle: bool = False
         self._prev_map_id: int | None = None
         self._prev_pos: tuple[int | None, int | None, int | None] | None = None
+        self._recent_positions: deque[tuple[int | None, int | None, int | None]] = deque(maxlen=8)
         self._prev_hp_ratio: float = 1.0
         self._prev_opp_hp: int | None = None
         self._prev_state_sig: tuple[Any, ...] | None = None
@@ -77,6 +80,8 @@ class ProgressWatchdog:
         self.repeat_tile_streak = 0
         self.stuck_action_streak = 0
         self.same_pos_streak = 0
+        self.oscillation_streak = 0
+        self._recent_positions.clear()
         self._prev_in_battle = False
         self._prev_opp_hp = None
         self._prev_state_sig = None
@@ -85,7 +90,12 @@ class ProgressWatchdog:
         self.turns_since_progress = 0
 
     def current_loop_penalty(self) -> float:
-        effective_streak = max(self.repeat_tile_streak, self.stuck_action_streak, self.same_pos_streak)
+        effective_streak = max(
+            self.repeat_tile_streak,
+            self.stuck_action_streak,
+            self.same_pos_streak,
+            self.oscillation_streak,
+        )
         if effective_streak < 3:
             return 0.0
         return round(min(40.0, (effective_streak - 2) * 0.5), 2)
@@ -284,8 +294,14 @@ class ProgressWatchdog:
             else:
                 self.same_pos_streak = 0
             self._prev_pos = pos
+            self._recent_positions.append(pos)
+            if len(self._recent_positions) >= 6 and len(set(self._recent_positions)) <= 2:
+                self.oscillation_streak += 1
+            else:
+                self.oscillation_streak = 0
         else:
             self.same_pos_streak = 0
+            self.oscillation_streak = 0
 
         loop_penalty = self.current_loop_penalty()
         score = self.compute_progress_score(state)
