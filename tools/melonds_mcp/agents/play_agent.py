@@ -597,6 +597,13 @@ def build_turn_prompt(
             for a in pad["last_actions"][-2:]
         )
     )
+    cutscene_lock_hits = sum(
+        1
+        for a in pad["last_actions"][-6:]
+        if a.get("action") in ("enter_warp", "navigate_to")
+        and "ui_changed:cutscene_or_locked" in str(a.get("outcome", ""))
+    )
+    recent_cutscene_lock_loop = cutscene_lock_hits >= 2
     goal_coord_mismatch = False
     if state.game_loaded and state.ui_state == "overworld" and cur_map is not None:
         px_cur = state.overworld.get("x")
@@ -619,6 +626,11 @@ def build_turn_prompt(
         lines.extend([
             "",
             f"[HINT: UI state is '{state.ui_state}' — movement tools are LOCKED. Call press_sequence(buttons=[\"A\"]) to advance, or wait_seconds(1.0) if fading.]",
+        ])
+    elif recent_cutscene_lock_loop and state.game_loaded and state.ui_state == "overworld":
+        lines.extend([
+            "",
+            "[HINT: Repeated enter_warp/navigate_to calls are triggering ui_changed:cutscene_or_locked! STOP repeating that target and call explore_direction(direction='Up' or 'Right', max_steps=16) to leave the area.]",
         ])
     elif recent_failed_nav and state.game_loaded and state.ui_state == "overworld":
         lines.extend([
@@ -1018,6 +1030,35 @@ def run_single_turn(
         for call in parsed_calls[:3]:
             tname = call["name"]
             targs = dict(call.get("arguments") or {})
+            # Break out of cutscene_or_locked ping-pong loops on repeated enter_warp/navigate_to
+            if (
+                tname in ("enter_warp", "navigate_to")
+                and state.game_loaded
+                and state.ui_state == "overworld"
+            ):
+                recent_acts = memory.get_scratchpad().get("last_actions", [])[-6:]
+                cutscene_lock_hits = sum(
+                    1
+                    for a in recent_acts
+                    if a.get("action") in ("enter_warp", "navigate_to")
+                    and "ui_changed:cutscene_or_locked" in str(a.get("outcome", ""))
+                )
+                same_target_fails = sum(
+                    1
+                    for a in recent_acts
+                    if a.get("action") == tname
+                    and (a.get("args") or {}).get("x") == targs.get("x")
+                    and (a.get("args") or {}).get("y") == targs.get("y")
+                    and any(
+                        bad in str(a.get("outcome", ""))
+                        for bad in ("\"warped\":false", "\"arrived\":false", "too_many_obstacles", "max_steps_reached")
+                    )
+                )
+                if cutscene_lock_hits >= 2 or (watchdog.turns_since_progress >= 8 and same_target_fails >= 2):
+                    esc_dir = ("Up", "Right", "Left", "Down")[(turn // 2) % 4]
+                    tname = "explore_direction"
+                    targs = {"direction": esc_dir, "max_steps": 16, "run": True}
+
             # Auto-escape missing coords on navigate_to/enter_warp immediately, or repeated blocked moves when stuck.
             missing_coords = tname in ("navigate_to", "enter_warp") and (
                 targs.get("x") is None or targs.get("y") is None

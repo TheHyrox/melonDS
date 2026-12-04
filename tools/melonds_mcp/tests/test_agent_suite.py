@@ -1294,6 +1294,68 @@ def test_llm_clients_and_colab_kit() -> None:
     print("[PASS] Multi-provider LLM connector (Ollama/OpenAI/Gemini) & Colab kit tests")
 
 
+def test_cutscene_lock_escape() -> None:
+    import play_agent
+    from action_macros import ActionMacros
+    from library import GameLibrary
+    from memory_store import MemoryStore
+    from pokemon_pearl_ram import PearlMemoryProfile, PokemonPearlRAMReader
+    from watchdog import ProgressWatchdog, WatchdogTick
+
+    with tempfile.TemporaryDirectory() as td:
+        mem = MemoryStore(Path(td) / "mem.sqlite")
+        try:
+            lib = GameLibrary(memory_store=mem)
+            mock = FakeMCPClient()
+            prof = PearlMemoryProfile()
+            base = 0x02200000
+            mock.write_u32(prof.base_ptr_addr, base)
+            mock.write_u16(base + prof.map_id_offset, 411)
+            mock.write_s16(base + prof.x_offset, 10)
+            mock.write_s16(base + prof.y_offset, 10)
+
+            ram = PokemonPearlRAMReader(mock, library=lib, profile=prof)
+            macros = ActionMacros(mock, ram, mem, frame_sleep=0.0)
+            wd = ProgressWatchdog(mock, mem, savestate_dir=Path(td) / "ss", savestate_interval_sec=0)
+
+            # Record two prior enter_warp failures with ui_changed:cutscene_or_locked
+            mem.record_action(1, "enter_warp", {"x": 116, "y": 885}, 'enter_warp={"warped":false,"reason":"ui_changed:cutscene_or_locked"}')
+            mem.record_action(2, "press_sequence", {"buttons": ["A"]}, 'press_sequence={"pressed":["A"]}')
+            mem.record_action(3, "enter_warp", {"x": 116, "y": 885}, 'enter_warp={"warped":false,"reason":"ui_changed:cutscene_or_locked"}')
+
+            st = ram.read_state()
+            prompt = play_agent.build_turn_prompt(
+                turn=4,
+                state=st,
+                tick=WatchdogTick(progress_score=100.0, score_delta=0.0, turns_since_progress=4),
+                memory=mem,
+                library=lib,
+            )
+            assert "ui_changed:cutscene_or_locked" in prompt and "explore_direction" in prompt
+
+            fake_llm = FakeOllamaClient([{
+                "content": "",
+                "tool_calls": [{"function": {"name": "enter_warp", "arguments": {"x": 116, "y": 885}}}],
+            }])
+            res = play_agent.run_single_turn(
+                turn=4,
+                ollama=fake_llm,
+                mcp=mock,
+                ram_reader=ram,
+                macros=macros,
+                library=lib,
+                memory=mem,
+                watchdog=wd,
+                model="qwen3:32b",
+                native_tools=True,
+                use_screenshot=False,
+            )
+            assert res["outcome"].startswith("explore_direction="), f"Expected explore_direction override, got {res['outcome']}"
+        finally:
+            mem.close()
+    print("[PASS] Cutscene-lock ping-pong auto-escape regression test")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -1307,6 +1369,7 @@ def main() -> int:
     test_ram_only_and_switch_macro()
     test_training_exporter()
     test_llm_clients_and_colab_kit()
+    test_cutscene_lock_escape()
     return 0
 
 
