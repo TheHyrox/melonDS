@@ -74,6 +74,7 @@ class ProgressWatchdog:
         self._battle_damage_reward: float = 0.0
         self._battles_cleared: int = 0
         self._blackout_reported: bool = False
+        self._last_stall_reflect_turn: int = -100
 
     def on_rollback(self) -> None:
         """Reset transient battle/streak state after a savestate rollback so score doesn't inflate."""
@@ -88,6 +89,7 @@ class ProgressWatchdog:
         self._battle_damage_reward = 0.0
         self._battles_cleared = 0
         self.turns_since_progress = 0
+        self._last_stall_reflect_turn = -100
 
     def current_loop_penalty(self) -> float:
         effective_streak = max(
@@ -234,6 +236,14 @@ class ProgressWatchdog:
 
         if trigger is None and turn > 0 and turn % self.reflect_interval_turns == 0:
             trigger = "periodic_50"
+        elif (
+            trigger is None
+            and turn > 0
+            and self.turns_since_progress >= 15
+            and (turn - self._last_stall_reflect_turn) >= 15
+        ):
+            self._last_stall_reflect_turn = turn
+            trigger = "stall_15"
 
         self._prev_in_battle = in_battle
         self._prev_map_id = cur_map

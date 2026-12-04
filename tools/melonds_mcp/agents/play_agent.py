@@ -818,6 +818,12 @@ def run_reflection(
             '"new_sub_goal": "optional immediate next sub-goal"}'
         )
 
+        user_msg: dict[str, Any] = {"role": "user", "content": prompt}
+        if trigger == "stall_15":
+            shot = _capture_screenshot_b64(mcp, 256)
+            if shot:
+                user_msg["images"] = [shot]
+
         resp = ollama.chat(
             model=model,
             messages=[
@@ -830,7 +836,7 @@ def run_reflection(
                         "'visual confirmation is crucial', or 'assess the environment'. Never invent Kanto locations."
                     ),
                 },
-                {"role": "user", "content": prompt},
+                user_msg,
             ],
             tools=None,
             think=think,
@@ -1177,7 +1183,14 @@ def run_single_turn(
                 )
                 if same_dir_blocked >= 2:
                     perp = ("Up", "Down") if req_dir in ("Left", "Right") else ("Right", "Left")
-                    targs["direction"] = perp[turn % 2]
+                    # Avoid picking a direction that just bounced across a map border in recent turns.
+                    recent_map_dirs = {
+                        str((a.get("args") or {}).get("direction", "")).strip().capitalize()
+                        for a in memory.get_scratchpad().get("last_actions", [])[-6:]
+                        if "map_changed:" in str(a.get("outcome", ""))
+                    }
+                    choices = [d for d in perp if d not in recent_map_dirs] or list(perp)
+                    targs["direction"] = choices[(turn // 3) % len(choices)]
 
             # Break out of hard-blocked pockets (blocked_all_sides / too_many_obstacles) in overworld.
             if (
