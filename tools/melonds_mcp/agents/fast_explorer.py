@@ -89,10 +89,13 @@ class FastExplorerWorker:
         self._recorded_warps: set[tuple[int, int, int, int]] = set()
         self._recorded_matchups: set[tuple[str, str]] = set()
         self._failed_warps_until: dict[tuple[int, int, int], int] = {}
+        self._avoid_nav_until: dict[tuple[int, int, int], int] = {}
         self._npc_cooldown_until: dict[tuple[int, int], int] = {}
         self._prev_stable_map_id: int | None = None
+        self._last_overworld_map_id: int | None = None
         self._last_warp_from_map: int | None = None
         self._last_warp_turn: int = -1000
+        self._locked_turns: int = 0
         self._battle_turns: int = 0
         self._battle_stagnant_turns: int = 0
         self._battle_last_opp_hp: int | None = None
@@ -136,6 +139,50 @@ class FastExplorerWorker:
                     source=f"worker:{self.memory.worker_id}",
                 )
 
+    def _try_ring_rollback(
+        self,
+        turn: int,
+        *,
+        stagnant_turns: int,
+        min_cooldown: int = 80,
+        prefix: str = "rollback",
+    ) -> str | None:
+        """Load an older ring savestate if available and cooldown allows."""
+        if (turn - self._last_rollback_turn) < min_cooldown:
+            return None
+        sdir = getattr(self.watchdog, "savestate_dir", None)
+        if not sdir or not Path(sdir).is_dir():
+            return None
+        rings = sorted(Path(sdir).glob("ring_*.ml1"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not rings:
+            return None
+        cur_best = float(getattr(self.watchdog, "best_score", 0.0))
+        if cur_best > self._last_rollback_best_score:
+            self._consec_rollbacks_no_progress = 0
+        # Never permanently disable rollback: after a longer stagnation cooldown, reset and retry rings.
+        if self._consec_rollbacks_no_progress >= len(rings):
+            if stagnant_turns >= 60 and (turn - self._last_rollback_turn) >= (min_cooldown * 2):
+                self._consec_rollbacks_no_progress = 0
+            else:
+                return None
+        start_idx = self._rollback_count % len(rings)
+        ordered_rings = rings[start_idx:] + rings[:start_idx]
+        for ring_path in ordered_rings:
+            try:
+                res = self.mcp.call_tool("load_state", {"path": str(ring_path)})
+                if not res.get("isError"):
+                    self._last_rollback_turn = turn
+                    self._rollback_count += 1
+                    self._consec_rollbacks_no_progress += 1
+                    self._last_rollback_best_score = cur_best
+                    self._post_rollback_roam_turns = 15
+                    if hasattr(self.watchdog, "on_rollback"):
+                        self.watchdog.on_rollback()
+                    return f"{prefix}:{ring_path.name}"
+            except Exception:
+                continue
+        return None
+
     def _step_battle(self, state: PearlGameState, turn: int = 0) -> str:
         self._battle_turns += 1
         opp = (state.battle or {}).get("opponent")
@@ -151,43 +198,19 @@ class FastExplorerWorker:
 
         # Guard against infinite savestate-rollback loops: roll back before any early return
         # (including opp_hp is None/0, so post-battle move-learn/victory loops also recover).
-        if (
-            self._battle_turns > 45
-            and self._battle_stagnant_turns >= 30
-            and (turn - self._last_rollback_turn) >= 80
-        ):
-            sdir = getattr(self.watchdog, "savestate_dir", None)
-            if sdir and Path(sdir).is_dir():
-                rings = sorted(Path(sdir).glob("ring_*.ml1"), key=lambda p: p.stat().st_mtime, reverse=True)
-                cur_best = float(getattr(self.watchdog, "best_score", 0.0))
-                if cur_best > self._last_rollback_best_score:
-                    self._consec_rollbacks_no_progress = 0
-                # Never permanently disable rollback: after a longer stagnation cooldown, reset and retry rings.
-                if rings and self._consec_rollbacks_no_progress >= len(rings):
-                    if self._battle_stagnant_turns >= 60 and (turn - self._last_rollback_turn) >= 160:
-                        self._consec_rollbacks_no_progress = 0
-                if rings and self._consec_rollbacks_no_progress < len(rings):
-                    # Cycle older rings on repeated rollbacks so we don't reload the same trap savestate.
-                    start_idx = self._rollback_count % len(rings)
-                    ordered_rings = rings[start_idx:] + rings[:start_idx]
-                    for ring_path in ordered_rings:
-                        try:
-                            res = self.mcp.call_tool("load_state", {"path": str(ring_path)})
-                            if not res.get("isError"):
-                                self._battle_turns = 0
-                                self._battle_stagnant_turns = 0
-                                self._battle_last_opp_hp = None
-                                self._run_attempts = 0
-                                self._last_rollback_turn = turn
-                                self._rollback_count += 1
-                                self._consec_rollbacks_no_progress += 1
-                                self._last_rollback_best_score = cur_best
-                                self._post_rollback_roam_turns = 15
-                                if hasattr(self.watchdog, "on_rollback"):
-                                    self.watchdog.on_rollback()
-                                return f"battle_rollback:{ring_path.name}"
-                        except Exception:
-                            continue
+        if self._battle_turns > 45 and self._battle_stagnant_turns >= 30:
+            rb = self._try_ring_rollback(
+                turn,
+                stagnant_turns=self._battle_stagnant_turns,
+                min_cooldown=80,
+                prefix="battle_rollback",
+            )
+            if rb is not None:
+                self._battle_turns = 0
+                self._battle_stagnant_turns = 0
+                self._battle_last_opp_hp = None
+                self._run_attempts = 0
+                return rb
 
         # If opponent is already fainted or battle is in intro/victory dialogue, advance text instead of tapping FIGHT/RUN.
         if opp_hp is None or opp_hp == 0:
@@ -402,6 +425,10 @@ class FastExplorerWorker:
 
     def _step_overworld(self, state: PearlGameState, turn: int, tick: Any) -> tuple[str, str]:
         map_id = int(state.overworld["map_id"])
+        if self._last_overworld_map_id is not None and map_id != self._last_overworld_map_id:
+            self._last_warp_from_map = self._last_overworld_map_id
+            self._last_warp_turn = turn
+        self._last_overworld_map_id = map_id
         px = int(state.overworld["x"])
         py = int(state.overworld["y"])
         visited = self.memory.get_visited_tiles(map_id)
@@ -430,11 +457,13 @@ class FastExplorerWorker:
             if candidates:
                 recent_back = (turn - self._last_warp_turn) < 20 and self._last_warp_from_map is not None
                 non_back = [w for w in candidates if not (recent_back and int(w["dest_map_id"]) == self._last_warp_from_map)]
-                pool = non_back or candidates
-                # Prefer warps leading to larger/outdoor maps (e.g. Twinleaf Town) over dead-end rooms.
-                pool.sort(key=lambda w: len(self.memory.get_visited_tiles(int(w["dest_map_id"]))), reverse=True)
-                chosen = pool[0]
-                warp_target = (int(chosen["x"]), int(chosen["y"]))
+                # Do not bounce right back through the only exit unless we've been stuck for a long time.
+                pool = non_back if non_back else (candidates if (not recent_back or tick.turns_since_progress >= 25) else [])
+                if pool:
+                    # Prefer warps leading to larger/outdoor maps (e.g. Twinleaf Town) over dead-end rooms.
+                    pool.sort(key=lambda w: len(self.memory.get_visited_tiles(int(w["dest_map_id"]))), reverse=True)
+                    chosen = pool[0]
+                    warp_target = (int(chosen["x"]), int(chosen["y"]))
 
         executed = False
         action_name = "move_steps"
@@ -458,20 +487,28 @@ class FastExplorerWorker:
                 executed = True
 
         if not executed and self._post_rollback_roam_turns <= 0:
-            # Avoid picking known warp tiles to already-visited maps as exploration frontiers (prevents immediate door re-entry).
+            # Avoid picking known warp tiles to already-visited maps or recently failed nav targets as frontiers.
             avoid_warps = {
                 (int(w["x"]), int(w["y"]))
                 for w in warps
                 if int(w["dest_map_id"]) in visited_maps
             }
+            for (amid, ax, ay), until_turn in list(self._avoid_nav_until.items()):
+                if turn >= until_turn:
+                    del self._avoid_nav_until[(amid, ax, ay)]
+                elif amid == map_id:
+                    avoid_warps.add((ax, ay))
             target = _find_nearest_frontier((px, py), visited, blocked, max_radius=18, avoid=avoid_warps)
             if target is None or tick.turns_since_progress >= 15:
                 target = _find_nearest_frontier((px, py), visited, blocked, max_radius=40, avoid=avoid_warps)
             if target is not None:
                 res = self.macros.navigate_to(target[0], target[1], max_steps=12, run=True, turn_num=turn)
                 action_name = "navigate_to"
-                outcome = f"nav({target[0]},{target[1]})->{res['reason']}"
-                if res.get("reason") != "no_path_found":
+                reason = str(res.get("reason", ""))
+                outcome = f"nav({target[0]},{target[1]})->{reason}"
+                if reason in ("target_out_of_map_range", "ui_changed:cutscene_or_locked", "no_path_found") or reason.startswith("cannot_move_in_state:"):
+                    self._avoid_nav_until[(map_id, target[0], target[1])] = turn + 25
+                if reason != "no_path_found":
                     executed = True
 
         if not executed:
@@ -500,6 +537,7 @@ class FastExplorerWorker:
             outcome = "wait:emulator_unavailable"
             action_name = "wait_seconds"
         elif state.ui_state == "battle" and not self._stale_battle_detected:
+            self._locked_turns = 0
             outcome = self._step_battle(state, turn=turn)
             if outcome == "stale_battle_overworld" and state.game_loaded and "map_id" in state.overworld:
                 self.ram._stale_battle_override = True
@@ -508,6 +546,7 @@ class FastExplorerWorker:
             else:
                 action_name = "battle_step"
         elif state.ui_state == "battle" and self._stale_battle_detected and state.game_loaded and "map_id" in state.overworld:
+            self._locked_turns = 0
             opp = (state.battle or {}).get("opponent")
             if opp and int(opp.get("hp", 0)) > 0:
                 self._stale_battle_detected = False
@@ -530,11 +569,31 @@ class FastExplorerWorker:
                     action_name = "battle_step"
         elif not state.game_loaded or not state.can_move or state.ui_state in ("title_or_intro", "dialogue", "menu", "cutscene_or_locked"):
             self._reset_battle_state()
-            res = self.macros.press_sequence(["A"], hold_frames=4, delay_frames=4)
-            outcome = f"press_A:{res}"
-            action_name = "press_sequence"
+            self._locked_turns += 1
+            rb = None
+            if self._locked_turns >= 30:
+                rb = self._try_ring_rollback(
+                    turn,
+                    stagnant_turns=self._locked_turns,
+                    min_cooldown=60,
+                    prefix="locked_rollback",
+                )
+            if rb is not None:
+                self._locked_turns = 0
+                outcome = rb
+                action_name = "load_state"
+            else:
+                if self._locked_turns <= 8:
+                    seq = ["A"]
+                else:
+                    escape_cycle = (["B"], ["A"], ["Down", "A"], ["B", "B"], ["Up", "A"], ["Left", "A"], ["Right", "A"])
+                    seq = escape_cycle[(self._locked_turns - 9) % len(escape_cycle)]
+                res = self.macros.press_sequence(seq, hold_frames=4, delay_frames=4)
+                outcome = f"press_{'+'.join(seq)}:{res}"
+                action_name = "press_sequence"
         else:
             self._reset_battle_state()
+            self._locked_turns = 0
             action_name, outcome = self._step_overworld(state, turn, tick)
 
         cur_map = state.overworld.get("map_id") if state.game_loaded else None

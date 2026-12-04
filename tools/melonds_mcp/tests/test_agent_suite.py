@@ -1396,6 +1396,88 @@ def test_stale_battle_probe_recovery() -> None:
     print("[PASS] Stale-battle overworld probe & automatic override reset test")
 
 
+def test_fast_explorer_loop_escapes() -> None:
+    from fast_explorer import FastExplorerWorker
+    from pokemon_pearl_ram import PearlGameState
+    from watchdog import ProgressWatchdog
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        ring_file = tmp_path / "ring_001.ml1"
+        ring_file.write_bytes(b"ML1_STUB")
+        mem = MemoryStore(tmp_path / "mem.sqlite", worker_id="fast-test")
+        try:
+            mock = FakeMCPClient()
+            lib = GameLibrary()
+            class _FakeRAM:
+                def __init__(self, st: PearlGameState) -> None:
+                    self.state = st
+                    self._stale_battle_override = False
+
+                def read_state(self) -> PearlGameState:
+                    return self.state
+
+            locked_state = PearlGameState(
+                game_loaded=True,
+                ui_state="cutscene_or_locked",
+                can_move=False,
+                overworld={"map_id": 414, "map_name": "Player's House 1F", "x": 6, "y": 8},
+            )
+            fake_ram = _FakeRAM(locked_state)
+            macros = ActionMacros(mock, fake_ram, mem, frame_sleep=0.0)
+            wd = ProgressWatchdog(mock, mem, savestate_dir=tmp_path)
+            worker = FastExplorerWorker(mock, fake_ram, macros, lib, mem, wd, rng_seed=42)
+
+            outcomes: list[str] = []
+            for t in range(1, 32):
+                res = worker.step(t)
+                outcomes.append(res["outcome"])
+            assert outcomes[0].startswith("press_A:"), f"Expected press_A initially, got {outcomes[0]}"
+            assert outcomes[8].startswith("press_B:"), f"Expected press_B escape at turn 9, got {outcomes[8]}"
+            assert any(o.startswith("locked_rollback:") for o in outcomes), f"Expected locked_rollback, got {outcomes[-3:]}"
+
+            # Verify no immediate warp bounce-back when the only exit leads to _last_warp_from_map
+            ov_state = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                can_move=True,
+                overworld={"map_id": 413, "map_name": "Rival's House 2F", "x": 3, "y": 4},
+                map_events={"warps": [{"x": 3, "y": 4, "dest_map_id": 412, "dest_map_name": "Rival's House 1F"}], "npcs": []},
+            )
+            fake_ram.state = ov_state
+            mem.record_visited_tile(412, 2, 3, turn=1)
+            worker._last_warp_from_map = 412
+            worker._last_warp_turn = 10
+            worker._last_overworld_map_id = 413
+            worker._post_rollback_roam_turns = 0
+
+            class _StubMacros:
+                def __init__(self) -> None:
+                    self.nav_targets: list[tuple[int, int]] = []
+
+                def enter_warp(self, *a: Any, **kw: Any) -> dict[str, Any]:
+                    raise AssertionError("Should not bounce back through the only warp immediately")
+
+                def navigate_to(self, x: int, y: int, **kw: Any) -> dict[str, Any]:
+                    self.nav_targets.append((x, y))
+                    return {"arrived": False, "reason": "ui_changed:cutscene_or_locked"}
+
+                def move_steps(self, d: str, **kw: Any) -> dict[str, Any]:
+                    return {"stopped_reason": "completed"}
+
+            stub_macros = _StubMacros()
+            worker.macros = stub_macros  # type: ignore[assignment]
+            tick = type("Tick", (), {"turns_since_progress": 10, "progress_score": 100.0})()
+            worker._step_overworld(ov_state, turn=15, tick=tick)
+            first_nav = stub_macros.nav_targets[0]
+            assert (413, first_nav[0], first_nav[1]) in worker._avoid_nav_until
+            worker._step_overworld(ov_state, turn=16, tick=tick)
+            assert stub_macros.nav_targets[1] != first_nav, "Should not re-pick cooled-down nav target"
+        finally:
+            mem.close()
+    print("[PASS] FastExplorer cutscene/warp-pingpong escape regression test")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -1411,6 +1493,7 @@ def main() -> int:
     test_llm_clients_and_colab_kit()
     test_cutscene_lock_escape()
     test_stale_battle_probe_recovery()
+    test_fast_explorer_loop_escapes()
     return 0
 
 
