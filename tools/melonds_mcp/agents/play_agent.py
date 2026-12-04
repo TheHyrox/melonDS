@@ -30,6 +30,7 @@ from action_macros import ActionMacros
 from battle_engine import BattleAnalyzer
 from game_profiles import detect_profile_from_ram, get_profile
 from library import GameLibrary
+from llm_client import create_llm_client
 from memory_store import MemoryStore
 from ollama_agent import (
     MCPStdioClient,
@@ -691,6 +692,7 @@ def run_reflection(
     memory: MemoryStore,
     model: str,
     think: bool | None = None,
+    num_ctx: int = 8192,
     num_predict: int = 2048,
 ) -> dict[str, Any]:
     """Pause gameplay, review trajectory, extract 1-3 lessons, and update Knowledge Base."""
@@ -763,6 +765,7 @@ def run_reflection(
             ],
             tools=None,
             think=think,
+            num_ctx=num_ctx,
             num_predict=num_predict,
         )
         raw_text = (resp.get("message", {}).get("content", "") or "").strip()
@@ -872,6 +875,7 @@ def run_single_turn(
     screenshot_max_width: int = 256,
     use_screenshot: bool = True,
     think: bool | None = None,
+    num_ctx: int = 8192,
     num_predict: int = 2048,
     vis_html_path: str | Path | None = None,
     verbose: bool = False,
@@ -905,6 +909,7 @@ def run_single_turn(
             memory=memory,
             model=model,
             think=think,
+            num_ctx=num_ctx,
             num_predict=num_predict,
         )
 
@@ -945,6 +950,7 @@ def run_single_turn(
         messages=messages,
         tools=ollama_tools,
         think=think,
+        num_ctx=num_ctx,
         num_predict=num_predict,
     )
     def _extract_calls(r: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
@@ -974,6 +980,7 @@ def run_single_turn(
             messages=[{"role": "system", "content": sys_content}, terse_msg],
             tools=ollama_tools,
             think=think,
+            num_ctx=num_ctx,
             num_predict=num_predict,
         )
         parsed_calls, assistant_msg, content = _extract_calls(resp)
@@ -1121,8 +1128,11 @@ def run_single_turn(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Autonomous Play & Investigate Mode agent for Pokémon Pearl.")
-    parser.add_argument("--model", default=os.environ.get("OLLAMA_MODEL", "qwen3-vl:4b"))
-    parser.add_argument("--ollama-url", default=os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434"))
+    parser.add_argument("--model", default=os.environ.get("LLM_MODEL", os.environ.get("OLLAMA_MODEL", "qwen3:14b")))
+    parser.add_argument("--provider", choices=["auto", "ollama", "openai", "gemini"], default=os.environ.get("LLM_PROVIDER", "auto"))
+    parser.add_argument("--ollama-url", "--api-url", dest="api_url", default=os.environ.get("LLM_API_URL", os.environ.get("OPENAI_BASE_URL", os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434"))))
+    parser.add_argument("--api-key", default=os.environ.get("LLM_API_KEY", ""))
+    parser.add_argument("--num-ctx", type=int, default=8192)
     parser.add_argument("--mcp-host", default=os.environ.get("MELONDS_MCP_HOST", "127.0.0.1"))
     parser.add_argument("--mcp-port", type=int, default=int(os.environ.get("MELONDS_MCP_PORT", "7878")))
     parser.add_argument("--max-turns", type=int, default=0, help="Max turns to run (0 = run indefinitely).")
@@ -1154,7 +1164,12 @@ def main() -> int:
 
     memory = MemoryStore(args.memory_db, worker_id=args.worker_id)
     library = GameLibrary(memory_store=memory)
-    ollama = OllamaClient(args.ollama_url)
+    ollama = create_llm_client(
+        provider=args.provider,
+        model=args.model,
+        base_url=args.api_url,
+        api_key=args.api_key,
+    )
     mcp = MCPStdioClient(args.mcp_host, args.mcp_port)
 
     try:
@@ -1210,6 +1225,7 @@ def main() -> int:
                 screenshot_max_width=args.screenshot_max_width,
                 use_screenshot=not args.no_screenshot,
                 think=think_param,
+                num_ctx=args.num_ctx,
                 num_predict=args.num_predict,
                 vis_html_path=args.vis_html,
                 verbose=args.verbose,

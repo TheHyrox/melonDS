@@ -74,7 +74,11 @@ def main() -> int:
     parser.add_argument("--base-port", type=int, default=7878)
     parser.add_argument("--rom", default=str(DEFAULT_ROM))
     parser.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
-    parser.add_argument("--model", default=os.environ.get("OLLAMA_MODEL", "qwen3-vl:8b"))
+    parser.add_argument("--model", default=os.environ.get("LLM_MODEL", os.environ.get("OLLAMA_MODEL", "qwen3:14b")))
+    parser.add_argument("--provider", choices=["auto", "ollama", "openai", "gemini"], default=os.environ.get("LLM_PROVIDER", "auto"))
+    parser.add_argument("--api-url", default=os.environ.get("LLM_API_URL", os.environ.get("OPENAI_BASE_URL", os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434"))))
+    parser.add_argument("--api-key", default=os.environ.get("LLM_API_KEY", ""))
+    parser.add_argument("--num-ctx", type=int, default=8192)
     parser.add_argument("--headless", action="store_true", default=True, help="Run melonDS with QT_QPA_PLATFORM=offscreen.")
     parser.add_argument("--gui", action="store_true", help="Disable offscreen mode and show melonDS windows.")
     parser.add_argument("--no-screenshot", "--ram-only", dest="no_screenshot", action="store_true", help="Run VLM in RAM-only mode.")
@@ -146,6 +150,9 @@ def main() -> int:
             sys.executable,
             str(TOOLS_DIR / "play_agent.py"),
             "--model", args.model,
+            "--provider", args.provider,
+            "--api-url", args.api_url,
+            "--num-ctx", str(args.num_ctx),
             "--mcp-port", str(args.base_port),
             "--worker-id", "vlm-0",
             "--memory-db", str(shared_db),
@@ -159,6 +166,8 @@ def main() -> int:
             vlm_cmd.append("--no-screenshot")
         if args.profile:
             vlm_cmd.extend(["--profile", args.profile])
+        if args.api_key:
+            vlm_cmd.extend(["--api-key", args.api_key])
         worker_specs.append(("vlm-0", vlm_cmd))
         worker_procs: dict[str, subprocess.Popen[Any]] = {}
         worker_restarts: dict[str, int] = {}

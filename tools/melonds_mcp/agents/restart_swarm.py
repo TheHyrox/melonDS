@@ -16,7 +16,7 @@ LOG_PATH = REPO_ROOT / "reports" / "pearl_swarm" / "swarm_runner.log"
 
 DEFAULT_WORKERS = 2
 DEFAULT_BASE_PORT = 7878
-DEFAULT_MODEL = "qwen3-vl:8b"
+DEFAULT_MODEL = os.environ.get("LLM_MODEL", os.environ.get("OLLAMA_MODEL", "qwen3:14b"))
 DEFAULT_REFLECT_EVERY = 50
 DEFAULT_SAVESTATE = "bootAfterStarterAndCaptureTutorialSaveState.mln"
 
@@ -62,6 +62,10 @@ def start_swarm(
     model: str,
     reflect_every: int,
     savestate: str,
+    provider: str = "auto",
+    api_url: str = "",
+    api_key: str = "",
+    num_ctx: int = 8192,
 ) -> int:
     """Launch swarm_runner.py detached and return its PID."""
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -72,9 +76,15 @@ def start_swarm(
         "--workers", str(workers),
         "--base-port", str(base_port),
         "--model", model,
+        "--provider", provider,
+        "--num-ctx", str(num_ctx),
         "--reflect-every", str(reflect_every),
         "--savestate", savestate,
     ]
+    if api_url:
+        cmd.extend(["--api-url", api_url])
+    if api_key:
+        cmd.extend(["--api-key", api_key])
     with LOG_PATH.open("ab") as log_file:
         proc = subprocess.Popen(
             cmd,
@@ -95,12 +105,26 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parser.add_argument("--base-port", type=int, default=DEFAULT_BASE_PORT)
     parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--provider", choices=["auto", "ollama", "openai", "gemini"], default=os.environ.get("LLM_PROVIDER", "auto"))
+    parser.add_argument("--api-url", default=os.environ.get("LLM_API_URL", ""))
+    parser.add_argument("--api-key", default=os.environ.get("LLM_API_KEY", ""))
+    parser.add_argument("--num-ctx", type=int, default=8192)
     parser.add_argument("--reflect-every", type=int, default=DEFAULT_REFLECT_EVERY)
     parser.add_argument("--savestate", default=DEFAULT_SAVESTATE)
     args = parser.parse_args()
 
     stop_swarm(args.base_port, args.workers)
-    pid = start_swarm(args.workers, args.base_port, args.model, args.reflect_every, args.savestate)
+    pid = start_swarm(
+        args.workers,
+        args.base_port,
+        args.model,
+        args.reflect_every,
+        args.savestate,
+        provider=args.provider,
+        api_url=args.api_url,
+        api_key=args.api_key,
+        num_ctx=args.num_ctx,
+    )
     print(f"Restarted swarm_runner.py (pid={pid}), logging to {LOG_PATH}")
     return 0
 

@@ -16,7 +16,7 @@ Model Context Protocol (MCP) connector for **melonDS**, enabling AI agents (**ag
 - `server.py` — Stdio MCP bridge (pure Python 3 stdlib, connects to melonDS on `127.0.0.1:7878`)
 - `core/` — `ollama_agent.py`, `game_profiles.py`, `pokemon_pearl_ram.py`, `library.py`, `battle_engine.py`, `action_macros.py`, `memory_store.py`, `watchdog.py`
 - `agents/` — `play_agent.py`, `fast_explorer.py`, `swarm_runner.py`, `restart_swarm.py`, `bug_hunter.py`
-- `training/` — `export_training_data.py` (SQLite → ChatML/ShareGPT JSONL + Colab QLoRA bundle)
+- `training/` — `export_training_data.py`, `colab_setup.sh`, `colab_pokemon_ai.ipynb` (SQLite → JSONL + Colab QLoRA 14B pipeline)
 - `ui/` — `map_visualizer.py`, `dashboard.py`
 - `data/` — Gen 4 Pokédex, moves, type chart, and Sinnoh maps JSONs
 - `tests/` — `test_agent_suite.py`, `test_mcp.py`
@@ -64,16 +64,22 @@ python3 tools/melonds_mcp/core/ollama_agent.py \
   --prompt "Take a screenshot of melonDS and describe what is on screen."
 ```
 
-### Autonomous Play / Swarm / Training Export
+### Autonomous Play / Swarm / Multi-Provider / Colab Training
 ```bash
-# RAM-only autonomous agent
+# Local RAM-only autonomous agent (Ollama)
 python3 tools/melonds_mcp/agents/play_agent.py --ram-only --profile auto --model qwen3:14b
+
+# OpenAI-compatible / vLLM server on Google Colab
+python3 tools/melonds_mcp/agents/play_agent.py --ram-only --provider openai --api-url https://YOUR_TUNNEL/v1 --model Qwen/Qwen3-32B
+
+# Google Gemini API
+GEMINI_API_KEY=... python3 tools/melonds_mcp/agents/play_agent.py --ram-only --provider gemini --model gemini-2.5-flash
 
 # Multi-instance swarm (1 LLM + N-1 fast explorers)
 python3 tools/melonds_mcp/agents/swarm_runner.py --workers 2 --ram-only --profile pearl_usa_rev5
 
-# Export trajectories for Colab QLoRA fine-tuning
-python3 tools/melonds_mcp/training/export_training_data.py --db reports/pearl_swarm/agent_memory.sqlite --output train.jsonl
+# Export trajectories for Colab QLoRA fine-tuning (or open training/colab_pokemon_ai.ipynb)
+python3 tools/melonds_mcp/training/export_training_data.py --db reports/pearl_swarm/agent_memory.sqlite --output train.jsonl --emit-colab-config colab_qlora
 ```
 
 ## Available Tools

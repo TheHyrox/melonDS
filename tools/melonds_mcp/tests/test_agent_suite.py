@@ -1217,6 +1217,83 @@ def test_training_exporter() -> None:
     print("[PASS] SQLite migration, trajectory filtering/dedup & Colab QLoRA exporter tests")
 
 
+def test_llm_clients_and_colab_kit() -> None:
+    from llm_client import GeminiClient, OpenAICompatClient, RemoteOllamaClient, create_llm_client
+
+    assert isinstance(create_llm_client(provider="auto", model="qwen3:14b"), RemoteOllamaClient)
+    assert isinstance(create_llm_client(provider="auto", base_url="http://localhost:8000/v1", model="Qwen/Qwen3-32B"), OpenAICompatClient)
+    assert isinstance(create_llm_client(provider="auto", model="gemini-2.5-flash", api_key="test-key"), GeminiClient)
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+    oai = OpenAICompatClient(base_url="http://colab.local:8000/v1", api_key="secret")
+
+    def _fake_oai_post(url: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+        captured.append((url, payload))
+        assert headers.get("Authorization") == "Bearer secret"
+        return {
+            "choices": [{
+                "finish_reason": "length",
+                "message": {
+                    "content": "Moving up.",
+                    "reasoning_content": "Need to exit room.",
+                    "tool_calls": [{
+                        "type": "function",
+                        "function": {"name": "move_steps", "arguments": '{"direction":"Up","count":2}'},
+                    }],
+                },
+            }]
+        }
+
+    oai._post_json = _fake_oai_post  # type: ignore[method-assign]
+    oai_resp = oai.chat(
+        model="Qwen/Qwen3-32B",
+        messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "move_steps", "description": "move", "parameters": {"type": "object", "properties": {}}}}],
+        num_predict=512,
+    )
+    assert captured[0][0].endswith("/v1/chat/completions")
+    assert oai_resp["done_reason"] == "length"
+    assert oai_resp["message"]["tool_calls"][0]["function"]["name"] == "move_steps"
+    assert oai_resp["message"]["tool_calls"][0]["function"]["arguments"] == {"direction": "Up", "count": 2}
+
+    gem = GeminiClient(api_key="gem-secret")
+    gem_captured: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_gem_post(url: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+        gem_captured.append((url, payload))
+        return {
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": {
+                    "parts": [
+                        {"text": "Entering warp."},
+                        {"functionCall": {"name": "enter_warp", "args": {"x": 8, "y": 2}}},
+                    ]
+                },
+            }]
+        }
+
+    gem._post_json = _fake_gem_post  # type: ignore[method-assign]
+    gem_resp = gem.chat(
+        model="gemini-2.5-flash",
+        messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "warp"}],
+        tools=[{"type": "function", "function": {"name": "enter_warp", "description": "warp", "parameters": {"type": "object", "additionalProperties": False, "properties": {"x": {"type": "integer"}}}}}],
+        num_predict=256,
+    )
+    assert "gemini-2.5-flash:generateContent" in gem_captured[0][0]
+    assert "systemInstruction" in gem_captured[0][1]
+    assert "additionalProperties" not in json.dumps(gem_captured[0][1]["tools"])
+    assert gem_resp["done_reason"] == "stop"
+    assert gem_resp["message"]["tool_calls"][0]["function"] == {"name": "enter_warp", "arguments": {"x": 8, "y": 2}}
+
+    nb_path = _MCP_ROOT / "training" / "colab_pokemon_ai.ipynb"
+    sh_path = _MCP_ROOT / "training" / "colab_setup.sh"
+    assert nb_path.is_file() and sh_path.is_file()
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb.get("nbformat") == 4 and len(nb.get("cells", [])) >= 6
+    print("[PASS] Multi-provider LLM connector (Ollama/OpenAI/Gemini) & Colab kit tests")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -1229,6 +1306,7 @@ def main() -> int:
     test_battle_engine()
     test_ram_only_and_switch_macro()
     test_training_exporter()
+    test_llm_clients_and_colab_kit()
     return 0
 
 
