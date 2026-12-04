@@ -88,10 +88,13 @@ class MemoryStore:
             if markdown_export_path is not None
             else self.db_path.with_name("knowledge_base.md")
         )
-        self.conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        self.conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA busy_timeout=5000")
+        self.conn.execute("PRAGMA busy_timeout=15000")
+        try:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            pass
         self._init_schema()
 
     def _table_has_column(self, table: str, col: str) -> bool:
