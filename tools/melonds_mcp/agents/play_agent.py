@@ -1211,29 +1211,32 @@ def main() -> int:
         while not stop_requested:
             if args.max_turns > 0 and turn > args.max_turns:
                 break
-            info = run_single_turn(
-                turn=turn,
-                ollama=ollama,
-                mcp=mcp,
-                ram_reader=ram_reader,
-                macros=macros,
-                library=library,
-                memory=memory,
-                watchdog=watchdog,
-                model=args.model,
-                native_tools=native_tools,
-                screenshot_max_width=args.screenshot_max_width,
-                use_screenshot=not args.no_screenshot,
-                think=think_param,
-                num_ctx=args.num_ctx,
-                num_predict=args.num_predict,
-                vis_html_path=args.vis_html,
-                verbose=args.verbose,
-            )
-            print(
-                f"[Turn {info['turn']}] ui={info['ui_state']} score={info['progress_score']} "
-                f"stuck={info['turns_since_progress']} -> {info['outcome'][:120]}"
-            )
+            try:
+                info = run_single_turn(
+                    turn=turn,
+                    ollama=ollama,
+                    mcp=mcp,
+                    ram_reader=ram_reader,
+                    macros=macros,
+                    library=library,
+                    memory=memory,
+                    watchdog=watchdog,
+                    model=args.model,
+                    native_tools=native_tools,
+                    screenshot_max_width=args.screenshot_max_width,
+                    use_screenshot=not args.no_screenshot,
+                    think=think_param,
+                    num_ctx=args.num_ctx,
+                    num_predict=args.num_predict,
+                    vis_html_path=args.vis_html,
+                    verbose=args.verbose,
+                )
+                print(
+                    f"[Turn {info['turn']}] ui={info['ui_state']} score={info['progress_score']} "
+                    f"stuck={info['turns_since_progress']} -> {info['outcome'][:120]}"
+                )
+            except (TimeoutError, RuntimeError) as exc:
+                sys.stderr.write(f"[Turn {turn}] LLM error/timeout ({exc}); retrying next turn...\n")
             turn += 1
 
         memory.export_markdown()

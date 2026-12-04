@@ -31,7 +31,7 @@ def _http_post_json(
     payload: dict[str, Any],
     *,
     headers: dict[str, str] | None = None,
-    timeout: float = 120.0,
+    timeout: float = 300.0,
 ) -> dict[str, Any]:
     req_headers = {"Content-Type": "application/json"}
     if headers:
@@ -59,7 +59,7 @@ class RemoteOllamaClient(OllamaClient):
         self,
         base_url: str = "http://127.0.0.1:11434",
         api_key: str = "",
-        timeout: float = 120.0,
+        timeout: float = 300.0,
     ) -> None:
         super().__init__(base_url=base_url, timeout=timeout)
         self.api_key = api_key.strip()
@@ -76,7 +76,7 @@ class OpenAICompatClient:
         self,
         base_url: str = "http://127.0.0.1:8000/v1",
         api_key: str = "",
-        timeout: float = 120.0,
+        timeout: float = 300.0,
     ) -> None:
         cleaned = base_url.strip().rstrip("/")
         if cleaned.endswith("/chat/completions"):
@@ -188,7 +188,7 @@ class GeminiClient:
         self,
         api_key: str = "",
         base_url: str = "https://generativelanguage.googleapis.com/v1beta",
-        timeout: float = 120.0,
+        timeout: float = 300.0,
     ) -> None:
         self.api_key = (api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
         self.base_url = base_url.strip().rstrip("/")
@@ -300,7 +300,7 @@ def create_llm_client(
     model: str = "",
     base_url: str = "",
     api_key: str = "",
-    timeout: float = 120.0,
+    timeout: float = 300.0,
 ) -> RemoteOllamaClient | OpenAICompatClient | GeminiClient:
     """Instantiate the appropriate LLM client for Ollama, OpenAI/vLLM, or Gemini."""
     prov = (provider or "auto").strip().lower()
