@@ -36,7 +36,8 @@ if [[ ! -x "${MELONDS_BIN}" ]]; then
     libegl1-mesa-dev libgles2-mesa-dev
 
   echo "[colab_setup] Building melonDS (Release, Ninja)..."
-  cmake -B "${BUILD_DIR}" -S "${REPO_ROOT}" -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake -B "${BUILD_DIR}" -S "${REPO_ROOT}" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_EXE_LINKER_FLAGS="-Wl,--allow-shlib-undefined"
   cmake --build "${BUILD_DIR}" -j"$(nproc)"
 
   if [[ -n "${DRIVE_BIN_DIR}" && -x "${MELONDS_BIN}" ]]; then
