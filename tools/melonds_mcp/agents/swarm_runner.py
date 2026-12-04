@@ -48,7 +48,10 @@ def _prepare_worker_rom(rom_path: Path, worker_dir: Path) -> Path:
     worker_dir.mkdir(parents=True, exist_ok=True)
     dst_rom = worker_dir / rom_path.name
     if not dst_rom.exists():
-        os.symlink(rom_path.resolve(), dst_rom)
+        try:
+            os.symlink(rom_path.resolve(), dst_rom)
+        except OSError:
+            shutil.copy2(rom_path.resolve(), dst_rom)
     src_sav = rom_path.with_suffix(".sav")
     dst_sav = dst_rom.with_suffix(".sav")
     if src_sav.is_file():
@@ -129,10 +132,11 @@ def main() -> int:
             port = args.base_port + idx
             wdir = state_dir / f"worker_{idx}"
             wrom = _prepare_worker_rom(rom_path, wdir)
+            err_log = (wdir / "melonds_stderr.log").open("wb")
             proc = subprocess.Popen(
                 [melonds_bin, "--mcp-port", str(port), str(wrom)],
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=err_log,
                 env=emu_env,
             )
             procs.append(proc)
