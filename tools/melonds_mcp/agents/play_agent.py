@@ -1347,6 +1347,23 @@ def run_single_turn(
                     state=state,
                     turn_num=turn,
                 )
+                if (
+                    tname in ("move_steps", "explore_direction", "navigate_to")
+                    and isinstance(res, dict)
+                    and str(res.get("stopped_reason") or res.get("reason") or "").startswith("map_changed:")
+                ):
+                    cur_pair = str(res.get("stopped_reason") or res.get("reason")).split(":", 1)[1]
+                    prev_hits = sum(
+                        1
+                        for a in memory.get_scratchpad().get("last_actions", [])[-8:]
+                        if "map_changed:" in str(a.get("outcome", ""))
+                    )
+                    if prev_hits >= 3:
+                        res["warning"] = (
+                            f"PING-PONG: you keep crossing a warp ({cur_pair}). That door/edge is NOT the way "
+                            "forward. Stay on this map and head AWAY from that tile (different direction, "
+                            "at least 6 tiles), or use navigate_to to a far unexplored tile."
+                        )
                 out_str = json.dumps(res, separators=(",", ":"))
                 if (
                     tname in ("move_steps", "explore_direction", "navigate_to")
