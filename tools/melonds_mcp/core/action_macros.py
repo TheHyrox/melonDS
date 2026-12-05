@@ -255,6 +255,14 @@ class ActionMacros:
                 "start_pos": None,
                 "end_pos": None,
             }
+        if not state.can_move:
+            return {
+                "direction": dname,
+                "steps_completed": 0,
+                "stopped_reason": f"cannot_move_in_state:{state.ui_state}",
+                "start_pos": (state.overworld.get("map_id"), state.overworld.get("x"), state.overworld.get("y")),
+                "end_pos": (state.overworld.get("map_id"), state.overworld.get("x"), state.overworld.get("y")),
+            }
 
         start_map = state.overworld.get("map_id")
         start_x = state.overworld.get("x")
@@ -268,7 +276,7 @@ class ActionMacros:
             res = self.move_steps(dname, 1, run=run, turn_num=turn_num)
             total_steps += int(res.get("steps_completed", 0))
             reason = str(res.get("stopped_reason", "completed"))
-            if reason.startswith("map_changed:") or reason.startswith("ui_changed:"):
+            if reason.startswith(("map_changed:", "ui_changed:", "cannot_move_in_state:")):
                 stopped_reason = reason
                 break
             if reason == "blocked":

@@ -87,6 +87,8 @@ def main() -> int:
     parser.add_argument("--no-screenshot", "--ram-only", dest="no_screenshot", action="store_true", help="Run VLM in RAM-only mode.")
     parser.add_argument("--profile", help="GameProfile ID (e.g. pearl_usa_rev5, auto) or JSON path.")
     parser.add_argument("--reflect-every", type=int, default=50, help="Run VLM reflection every N turns.")
+    parser.add_argument("--escalate-model", default=os.environ.get("ESCALATE_MODEL", ""), help="Stronger model to call when VLM is stuck.")
+    parser.add_argument("--branch-n", type=int, default=1, help="Best-of-N savestate branching on stuck/decision turns.")
     parser.add_argument("--savestate", help="Optional .ml1/.mln savestate to load into every worker on startup.")
     parser.add_argument("--fresh-savestate", action="store_true", help="Ignore best_checkpoint.ml1 and load --savestate directly.")
     args = parser.parse_args()
@@ -172,6 +174,10 @@ def main() -> int:
             vlm_cmd.extend(["--profile", args.profile])
         if args.api_key:
             vlm_cmd.extend(["--api-key", args.api_key])
+        if args.escalate_model:
+            vlm_cmd.extend(["--escalate-model", args.escalate_model])
+        if args.branch_n > 1:
+            vlm_cmd.extend(["--branch-n", str(args.branch_n)])
         worker_specs.append(("vlm-0", vlm_cmd))
         worker_procs: dict[str, subprocess.Popen[Any]] = {}
         worker_restarts: dict[str, int] = {}

@@ -205,7 +205,7 @@ class GeminiClient:
         return _http_post_json(url, payload, headers=headers, timeout=self.timeout)
 
     def get_capabilities(self, model: str) -> set[str]:
-        return {"tools"}
+        return {"tools", "thinking"}
 
     def supports_native_tools(self, model: str) -> bool:
         return True
@@ -215,6 +215,10 @@ class GeminiClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         num_predict: int,
+        *,
+        model: str = "",
+        think: bool | None = None,
+        temperature: float = 0.2,
     ) -> dict[str, Any]:
         system_parts: list[dict[str, str]] = []
         contents: list[dict[str, Any]] = []
@@ -235,12 +239,20 @@ class GeminiClient:
             if parts:
                 contents.append({"role": gem_role, "parts": parts})
 
+        gen_cfg: dict[str, Any] = {
+            "maxOutputTokens": int(num_predict),
+            "temperature": float(temperature),
+        }
+        if think is not False:
+            low_m = model.lower()
+            if "gemini-3" in low_m or "gemini-4" in low_m:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": "low", "includeThoughts": True}
+            elif "gemini-2.5" in low_m or think is True:
+                gen_cfg["thinkingConfig"] = {"includeThoughts": True}
+
         payload: dict[str, Any] = {
             "contents": contents,
-            "generationConfig": {
-                "maxOutputTokens": int(num_predict),
-                "temperature": 0.2,
-            },
+            "generationConfig": gen_cfg,
         }
         if system_parts:
             payload["systemInstruction"] = {"parts": system_parts}
@@ -266,8 +278,11 @@ class GeminiClient:
         think: bool | None = None,
         num_ctx: int = 8192,
         num_predict: int = 512,
+        temperature: float = 0.2,
     ) -> dict[str, Any]:
-        payload = self._build_payload(messages, tools, num_predict)
+        payload = self._build_payload(
+            messages, tools, num_predict, model=model, think=think, temperature=temperature
+        )
         url = f"{self.base_url}/models/{urllib.parse.quote(model, safe='')}:generateContent"
         if self.api_key:
             url = f"{url}?key={urllib.parse.quote(self.api_key, safe='')}"
@@ -292,10 +307,14 @@ class GeminiClient:
         parts = (cand.get("content") or {}).get("parts") or []
 
         text_chunks: list[str] = []
+        thought_chunks: list[str] = []
         norm_calls: list[dict[str, Any]] = []
         for part in parts:
             if "text" in part:
-                text_chunks.append(str(part["text"]))
+                if part.get("thought"):
+                    thought_chunks.append(str(part["text"]))
+                else:
+                    text_chunks.append(str(part["text"]))
             if "functionCall" in part:
                 fc = part["functionCall"] or {}
                 fn_args = fc.get("args") or {}
@@ -308,7 +327,7 @@ class GeminiClient:
                 "role": "assistant",
                 "content": "\n".join(text_chunks),
                 "tool_calls": norm_calls,
-                "thinking": "",
+                "thinking": "\n".join(thought_chunks),
             },
             "done_reason": "length" if finish_reason == "MAX_TOKENS" else "stop",
         }

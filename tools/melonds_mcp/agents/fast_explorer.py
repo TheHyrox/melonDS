@@ -47,17 +47,32 @@ def _find_nearest_frontier(
     max_radius: int = 18,
     avoid: set[tuple[int, int]] | None = None,
     dir_order: tuple[str, ...] | None = None,
+    heading: tuple[int, int] | None = None,
+    slack: int = 4,
 ) -> tuple[int, int] | None:
-    """BFS for the closest unvisited, non-blocked tile."""
+    """BFS for the closest unvisited, non-blocked tile.
+
+    With `heading`, every frontier tile within `slack` extra BFS steps of the nearest one is a
+    candidate and the one pointing most along `heading` wins, so workers sharing a map fan out
+    in different directions instead of all walking to the same tile.
+    """
     avoid_set = avoid or set()
     order = dir_order or tuple(VALID_DIRECTIONS.keys())
     deltas = [VALID_DIRECTIONS[d] for d in order if d in VALID_DIRECTIONS]
-    q: deque[tuple[int, int]] = deque([start])
+    q: deque[tuple[int, int, int]] = deque([(start[0], start[1], 0)])
     seen = {start}
+    best_dist: int | None = None
+    candidates: list[tuple[int, int, int]] = []
     while q:
-        cx, cy = q.popleft()
+        cx, cy, dist = q.popleft()
+        if best_dist is not None and dist > best_dist + slack:
+            break
         if (cx, cy) != start and (cx, cy) not in visited and (cx, cy) not in blocked and (cx, cy) not in avoid_set:
-            return (cx, cy)
+            if heading is None:
+                return (cx, cy)
+            if best_dist is None:
+                best_dist = dist
+            candidates.append((cx, cy, dist))
         for dx, dy in deltas:
             nx, ny = cx + dx, cy + dy
             if (nx, ny) in seen or (nx, ny) in blocked:
@@ -65,8 +80,38 @@ def _find_nearest_frontier(
             if abs(nx - start[0]) > max_radius or abs(ny - start[1]) > max_radius:
                 continue
             seen.add((nx, ny))
-            q.append((nx, ny))
-    return None
+            q.append((nx, ny, dist + 1))
+    if not candidates:
+        return None
+    hx, hy = heading
+
+    def _score(c: tuple[int, int, int]) -> float:
+        return (c[0] - start[0]) * hx + (c[1] - start[1]) * hy - 0.5 * c[2]
+
+    best = max(candidates, key=_score)
+    return (best[0], best[1])
+
+
+def _map_name(map_id: int) -> str:
+    try:
+        from map_tiers import _names
+
+        return _names().get(int(map_id), "")
+    except Exception:
+        return ""
+
+
+def _dest_already_visited(dest_id: int, visited_maps: set[int]) -> bool:
+    """True if `dest_id` or any visited map with the same name was visited.
+
+    Warp tables often point at a header map id (e.g. Route 201 = 301) while the player actually
+    lands in the seamless overworld id (Route 201 = 342). Without name matching the warp looks
+    "unvisited" forever and gets top priority every turn.
+    """
+    if dest_id in visited_maps:
+        return True
+    name = _map_name(dest_id)
+    return bool(name) and any(_map_name(m) == name for m in visited_maps)
 
 
 def _worker_exploration_profile(worker_id: str) -> tuple[int, tuple[str, ...], list[str]]:
@@ -81,6 +126,17 @@ def _worker_exploration_profile(worker_id: str) -> tuple[int, tuple[str, ...], l
         return 202, ("Left", "Down", "Up", "Right"), ["Left", "Left", "Down", "Down", "Up", "Right"]
     # fast-3 / default: North/Left/Right balanced
     return 303, ("Up", "Left", "Right", "Down"), ["Up", "Up", "Right", "Left", "Down"]
+
+
+def _worker_role(worker_id: str) -> str:
+    """Assign a distinct swarm role per worker ID."""
+    digits = "".join(ch for ch in worker_id if ch.isdigit())
+    slot = int(digits) % 3 if digits else (sum(ord(c) for c in worker_id) % 3)
+    if slot == 1:
+        return "warp_hunter"
+    if slot == 2:
+        return "frontier_explorer"
+    return "story_follower"
 
 
 class FastExplorerWorker:
@@ -104,6 +160,7 @@ class FastExplorerWorker:
         self.watchdog = watchdog
         wid = getattr(memory, "worker_id", "default")
         default_seed, self._dir_order, self._roam_bias = _worker_exploration_profile(wid)
+        self._role = _worker_role(wid)
         self.rng = random.Random(default_seed if rng_seed is None else rng_seed)
         self._recorded_warps: set[tuple[int, int, int, int]] = set()
         self._recorded_borders: set[tuple[int, int]] = set()
@@ -131,6 +188,15 @@ class FastExplorerWorker:
         self._consec_rollbacks_no_progress: int = 0
         self._last_rollback_best_score: float = -1.0
         self._post_rollback_roam_turns: int = 0
+        self._heading: tuple[int, int] = VALID_DIRECTIONS[self._dir_order[0]]
+        # Cycle detection: recent per-turn map ids, banned (from_map, to_map) transitions and the
+        # frontier targets that triggered each crossing (so nav can steer clear of banned borders).
+        self._map_history: deque[int] = deque(maxlen=30)
+        self._banned_transition_until: dict[tuple[int, int], int] = {}
+        self._crossing_targets: dict[tuple[int, int], set[tuple[int, int]]] = {}
+        self._warp_arrivals: dict[int, int] = {}
+        self._recent_action_outcomes: deque[tuple[int, str, str]] = deque(maxlen=10)
+        self._banned_action_until: dict[tuple[int, str, str], int] = {}
 
     def _record_map_discoveries(self, state: PearlGameState) -> None:
         if not state.game_loaded or state.ui_state != "overworld" or "map_id" not in state.overworld:
@@ -170,9 +236,35 @@ class FastExplorerWorker:
         min_cooldown: int = 80,
         prefix: str = "rollback",
     ) -> str | None:
-        """Load an older ring savestate if available and cooldown allows."""
+        """Load Go-Explore best_checkpoint.ml1 (if ahead) or an older ring savestate if cooldown allows."""
         if (turn - self._last_rollback_turn) < min_cooldown:
             return None
+        # Go-Explore: if the swarm has a shared best_checkpoint.ml1 with a higher score, jump there first.
+        cdir = getattr(self.watchdog, "_checkpoint_dir", None)
+        if cdir and Path(cdir).is_dir():
+            best_ckpt = Path(cdir) / "best_checkpoint.ml1"
+            best_meta = Path(cdir) / "best_checkpoint.json"
+            if best_ckpt.is_file() and best_ckpt.stat().st_size > 0:
+                ckpt_score = -1.0
+                if best_meta.is_file():
+                    try:
+                        import json as _json
+                        ckpt_score = float(_json.loads(best_meta.read_text(encoding="utf-8")).get("best_score", -1.0))
+                    except Exception:
+                        pass
+                cur_best = float(getattr(self.watchdog, "best_score", 0.0))
+                if ckpt_score > cur_best or (self._rollback_count % 2 == 1):
+                    try:
+                        res = self.mcp.call_tool("load_state", {"path": str(best_ckpt)})
+                        if not res.get("isError"):
+                            self._last_rollback_turn = turn
+                            self._rollback_count += 1
+                            self._post_rollback_roam_turns = 15
+                            if hasattr(self.watchdog, "on_rollback"):
+                                self.watchdog.on_rollback()
+                            return f"{prefix}:best_checkpoint.ml1"
+                    except Exception:
+                        pass
         sdir = getattr(self.watchdog, "savestate_dir", None)
         if not sdir or not Path(sdir).is_dir():
             return None
@@ -406,6 +498,8 @@ class FastExplorerWorker:
             if turn < self._npc_cooldown_until.get((map_id, nid), 0):
                 continue
             nx, ny = int(npc["x"]), int(npc["y"])
+            if self._is_action_banned(map_id, "talk_npc", f"talk_npc(#{nid}@{nx},{ny})", turn):
+                continue
 
             # Check if already adjacent, else pick a non-blocked adjacent tile
             adj_candidates: list[tuple[int, int, str]] = []
@@ -455,27 +549,96 @@ class FastExplorerWorker:
         self._run_attempts = 0
         self._switch_attempts = 0
 
+    def _is_action_banned(self, map_id: int, action_name: str, outcome_sig: str, turn: int) -> bool:
+        return turn < self._banned_action_until.get((map_id, action_name, outcome_sig), 0)
+
+    def _record_action_cycle(self, map_id: int | None, action_name: str, outcome: str, turn: int) -> None:
+        """If the same (map, action, outcome) repeats >= 3 times in 10 turns, ban it for 100 turns."""
+        if map_id is None or not outcome:
+            return
+        sig = outcome.split(";", 1)[0][:80]
+        key = (int(map_id), action_name, sig)
+        self._recent_action_outcomes.append(key)
+        if sum(1 for k in self._recent_action_outcomes if k == key) >= 3:
+            self._banned_action_until[key] = turn + 100
+
+    def _goal_heading(self) -> tuple[int, int]:
+        """For story_follower workers, orient heading toward the teacher's current_goal compass hint."""
+        if self._role == "story_follower":
+            try:
+                sp = self.memory.get_scratchpad()
+                goal_txt = f"{sp.get('current_goal', '')} {sp.get('sub_goal', '')}".lower()
+                for word, dname in (("north", "Up"), ("south", "Down"), ("east", "Right"), ("west", "Left")):
+                    if word in goal_txt:
+                        return VALID_DIRECTIONS[dname]
+            except Exception:
+                pass
+        return self._heading
+
+    def _is_banned(self, from_map: int, to_map: int, turn: int) -> bool:
+        to_map = self._warp_arrivals.get(to_map, to_map)
+        until = self._banned_transition_until.get((from_map, to_map), 0)
+        return turn < until
+
+    def _detect_map_cycle(self, map_id: int, turn: int) -> str | None:
+        """Ban a border/warp after bouncing A<->B repeatedly (e.g. Route 201 <-> Lake Verity)."""
+        if self._map_history and self._map_history[-1] == map_id:
+            return None
+        self._map_history.append(map_id)
+        hist = list(self._map_history)
+        if len(hist) < 6:
+            return None
+        transitions = list(zip(hist, hist[1:]))
+        prev_map = hist[-2]
+        back = sum(1 for t in transitions if t == (prev_map, map_id))
+        forth = sum(1 for t in transitions if t == (map_id, prev_map))
+        if back >= 3 and forth >= 2:
+            # Stay on the map we just arrived in; forbid returning to prev_map for a while.
+            self._banned_transition_until[(map_id, prev_map)] = turn + 150
+            self._map_history.clear()
+            self._map_history.append(map_id)
+            return f"cycle_ban({map_id}->{prev_map})"
+        return None
+
     def _step_overworld(self, state: PearlGameState, turn: int, tick: Any) -> tuple[str, str]:
         map_id = int(state.overworld["map_id"])
         if self._last_overworld_map_id is not None and map_id != self._last_overworld_map_id:
             self._last_warp_from_map = self._last_overworld_map_id
             self._last_warp_turn = turn
         self._last_overworld_map_id = map_id
+        cycle_note = self._detect_map_cycle(map_id, turn)
         px = int(state.overworld["x"])
         py = int(state.overworld["y"])
-        visited = self.memory.get_visited_tiles(map_id)
+        # Outdoor maps share world coordinates: pool tiles across map ids (see MemoryStore docs).
+        if hasattr(self.memory, "get_exploration_tiles"):
+            visited, blocked = self.memory.get_exploration_tiles(map_id, px, py, swarm=False)
+        else:
+            visited = self.memory.get_visited_tiles(map_id)
+            blocked = self.memory.get_blocked_tiles(map_id)
         visited_maps = self.memory.get_visited_maps()
-        blocked = self.memory.get_blocked_tiles(map_id)
         warps = state.map_events.get("warps") or []
+        warps = [w for w in warps if not self._is_banned(map_id, int(w["dest_map_id"]), turn)]
 
         warp_target: tuple[int, int] | None = None
-        # 1. Highest priority: enter any warp leading to an unvisited map (unless on cooldown)!
-        for w in warps:
-            wpos = (int(w["x"]), int(w["y"]))
-            cooldown = self._failed_warps_until.get((map_id, wpos[0], wpos[1]), 0)
-            if int(w["dest_map_id"]) not in visited_maps and wpos not in blocked and turn >= cooldown:
-                warp_target = wpos
-                break
+        warp_dest: int | None = None
+        # 1. Highest priority: enter any warp leading to an unvisited map (unless on cooldown or banned)!
+        #    frontier_explorer defers warps on large maps so it sweeps unvisited tiles first.
+        allow_unvisited_warp = self._role != "frontier_explorer" or len(visited) < 40 or tick.turns_since_progress >= 8
+        if allow_unvisited_warp:
+            for w in warps:
+                wpos = (int(w["x"]), int(w["y"]))
+                cooldown = self._failed_warps_until.get((map_id, wpos[0], wpos[1]), 0)
+                dest = int(w["dest_map_id"])
+                warp_sig = f"warp({wpos[0]},{wpos[1]})->{w.get('dest_map_name') or ''}"
+                if (
+                    not _dest_already_visited(self._warp_arrivals.get(dest, dest), visited_maps)
+                    and wpos not in blocked
+                    and turn >= cooldown
+                    and not self._is_action_banned(map_id, "enter_warp", warp_sig, turn)
+                ):
+                    warp_target = wpos
+                    warp_dest = dest
+                    break
 
         # 2. Anti-loop escape: only warp out if inside a small/indoor room (< 100 visited tiles)
         #    and avoid immediately bouncing back to the map we just came from.
@@ -499,6 +662,7 @@ class FastExplorerWorker:
                     pool.sort(key=lambda w: len(self.memory.get_visited_tiles(int(w["dest_map_id"]))), reverse=True)
                     chosen = pool[0]
                     warp_target = (int(chosen["x"]), int(chosen["y"]))
+                    warp_dest = int(chosen["dest_map_id"])
 
         executed = False
         action_name = "move_steps"
@@ -511,6 +675,16 @@ class FastExplorerWorker:
                 self._last_warp_from_map = map_id
                 self._last_warp_turn = turn
                 executed = True
+                arrived = res.get("to_map_id")
+                if arrived is None:
+                    try:
+                        after = self.ram.read_state()
+                        arrived = after.overworld.get("map_id") if after.game_loaded else None
+                    except Exception:
+                        arrived = None
+                if warp_dest is not None and arrived is not None and int(arrived) != warp_dest:
+                    # Remember that this warp's header id resolves to another (seamless) map id.
+                    self._warp_arrivals[warp_dest] = int(arrived)
             else:
                 self._failed_warps_until[(map_id, warp_target[0], warp_target[1])] = turn + 10
 
@@ -533,27 +707,39 @@ class FastExplorerWorker:
                     del self._avoid_nav_until[(amid, ax, ay)]
                 elif amid == map_id:
                     avoid_warps.add((ax, ay))
+            # Keep away from borders whose crossing is currently banned (anti ping-pong).
+            for (fmap, tmap), tiles in self._crossing_targets.items():
+                if fmap == map_id and self._is_banned(fmap, tmap, turn):
+                    for cx, cy in tiles:
+                        for ox in range(-2, 3):
+                            for oy in range(-2, 3):
+                                avoid_warps.add((cx + ox, cy + oy))
             for axis, sign, val in self._oob_limits.get(map_id, []):
                 for ax_ in range(px - 40, px + 41):
                     for ay_ in range(py - 40, py + 41):
                         c = ax_ if axis == "x" else ay_
                         if (c - val) * sign >= 0:
                             avoid_warps.add((ax_, ay_))
-            swarm_visited = (
-                self.memory.get_swarm_visited_tiles(map_id)
-                if hasattr(self.memory, "get_swarm_visited_tiles")
-                else visited
-            )
+            if hasattr(self.memory, "get_exploration_tiles"):
+                swarm_visited, _ = self.memory.get_exploration_tiles(map_id, px, py, swarm=True)
+            elif hasattr(self.memory, "get_swarm_visited_tiles"):
+                swarm_visited = self.memory.get_swarm_visited_tiles(map_id)
+            else:
+                swarm_visited = visited
+            heading = self._goal_heading()
             target = _find_nearest_frontier(
-                (px, py), swarm_visited, blocked, max_radius=18, avoid=avoid_warps, dir_order=self._dir_order
+                (px, py), swarm_visited, blocked, max_radius=18, avoid=avoid_warps,
+                dir_order=self._dir_order, heading=heading,
             )
             if target is None or tick.turns_since_progress >= 15:
                 target = _find_nearest_frontier(
-                    (px, py), swarm_visited, blocked, max_radius=40, avoid=avoid_warps, dir_order=self._dir_order
+                    (px, py), swarm_visited, blocked, max_radius=40, avoid=avoid_warps,
+                    dir_order=self._dir_order, heading=heading,
                 )
             if target is None:
                 target = _find_nearest_frontier(
-                    (px, py), visited, blocked, max_radius=40, avoid=avoid_warps, dir_order=self._dir_order
+                    (px, py), visited, blocked, max_radius=40, avoid=avoid_warps,
+                    dir_order=self._dir_order, heading=heading,
                 )
             if target is not None:
                 res = self.macros.navigate_to(target[0], target[1], max_steps=12, run=True, turn_num=turn)
@@ -562,6 +748,11 @@ class FastExplorerWorker:
                 outcome = f"nav({target[0]},{target[1]})->{reason}"
                 if reason.startswith("map_changed:"):
                     self._record_border_transition(state, reason, (px, py), target)
+                    try:
+                        to_id = int(reason.split("->", 1)[1])
+                        self._crossing_targets.setdefault((map_id, to_id), set()).add(target)
+                    except (IndexError, ValueError):
+                        pass
                     # Map ids split the world by region: anything beyond this crossing belongs to another map.
                     dx, dy = target[0] - px, target[1] - py
                     if dx or dy:
@@ -591,6 +782,8 @@ class FastExplorerWorker:
             if reason.startswith("map_changed:"):
                 self._record_border_transition(state, reason, (px, py), direction=d)
 
+        if cycle_note:
+            outcome = f"{cycle_note};{outcome}"
         return action_name, outcome
 
     def _record_border_transition(
@@ -704,6 +897,7 @@ class FastExplorerWorker:
         cur_map = state.overworld.get("map_id") if state.game_loaded else None
         cur_x = state.overworld.get("x") if state.game_loaded else None
         cur_y = state.overworld.get("y") if state.game_loaded else None
+        self._record_action_cycle(cur_map, action_name, outcome, turn)
         self.memory.record_action(turn, action_name, {}, outcome)
         self.memory.record_turn(
             turn=turn,

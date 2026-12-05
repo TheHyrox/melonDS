@@ -67,6 +67,16 @@ def _is_generic_platitude(lesson: str) -> bool:
     return False
 
 
+GLOBAL_COORD_MIN = 64  # Indoor maps use small local coords; outdoor maps use world-matrix coords (>= 64).
+
+
+def is_global_coord(x: Any, y: Any) -> bool:
+    try:
+        return int(x) >= GLOBAL_COORD_MIN or int(y) >= GLOBAL_COORD_MIN
+    except (TypeError, ValueError):
+        return False
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -481,10 +491,14 @@ class MemoryStore:
         self.conn.commit()
 
     def unmark_blocked_tile(self, map_id: int, x: int, y: int) -> None:
-        self.conn.execute(
-            "DELETE FROM blocked_tiles WHERE map_id = ? AND x = ? AND y = ?",
-            (map_id, x, y),
-        )
+        if is_global_coord(x, y):
+            # Outdoor maps share one world coordinate space: a walkable tile is walkable under every map id.
+            self.conn.execute("DELETE FROM blocked_tiles WHERE x = ? AND y = ?", (x, y))
+        else:
+            self.conn.execute(
+                "DELETE FROM blocked_tiles WHERE map_id = ? AND x = ? AND y = ?",
+                (map_id, x, y),
+            )
         self.conn.commit()
 
     def get_blocked_tiles(self, map_id: int) -> set[tuple[int, int]]:
@@ -493,6 +507,41 @@ class MemoryStore:
             (map_id,),
         ).fetchall()
         return {(int(r["x"]), int(r["y"])) for r in rows}
+
+    # --- Outdoor (seamless overworld) helpers -------------------------------------------------
+    # Sinnoh outdoor maps (towns/routes) report world-matrix coordinates (e.g. Route 201 ~ (100, 850)),
+    # and walking across an invisible border just changes map_id while x/y stay continuous. Tiles must
+    # therefore be pooled across outdoor map ids, otherwise a tile visited under Lake Verity (334) looks
+    # unexplored from Route 201 (342) and explorers ping-pong across the border forever.
+
+    def get_outdoor_visited_tiles(self, swarm: bool = True) -> set[tuple[int, int]]:
+        """Visited tiles with world coordinates, pooled across all outdoor map ids."""
+        sql = f"SELECT DISTINCT x, y FROM visited_tiles WHERE (x >= {GLOBAL_COORD_MIN} OR y >= {GLOBAL_COORD_MIN})"
+        params: tuple[Any, ...] = ()
+        if not swarm:
+            sql += " AND worker_id = ?"
+            params = (self.worker_id,)
+        return {(int(r["x"]), int(r["y"])) for r in self.conn.execute(sql, params).fetchall()}
+
+    def get_outdoor_blocked_tiles(self) -> set[tuple[int, int]]:
+        rows = self.conn.execute(
+            f"SELECT DISTINCT x, y FROM blocked_tiles WHERE (x >= {GLOBAL_COORD_MIN} OR y >= {GLOBAL_COORD_MIN})"
+        ).fetchall()
+        return {(int(r["x"]), int(r["y"])) for r in rows}
+
+    def get_exploration_tiles(
+        self, map_id: int, x: int, y: int, swarm: bool = False
+    ) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
+        """Return (visited, blocked) for frontier search, pooling outdoor maps when at world coordinates."""
+        if swarm:
+            visited = self.get_swarm_visited_tiles(map_id)
+        else:
+            visited = self.get_visited_tiles(map_id)
+        blocked = self.get_blocked_tiles(map_id)
+        if is_global_coord(x, y):
+            visited |= self.get_outdoor_visited_tiles(swarm=swarm)
+            blocked |= self.get_outdoor_blocked_tiles()
+        return visited, blocked
 
     def record_turn(
         self,

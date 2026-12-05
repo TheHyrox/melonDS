@@ -142,6 +142,16 @@ def _format_tool_calls_text(tool_calls: list[dict[str, Any]], thought: str) -> s
     return "\n".join(blocks)
 
 
+def _is_pure_press_a(tool_calls: list[dict[str, Any]]) -> bool:
+    if len(tool_calls) != 1:
+        return False
+    tc = tool_calls[0]
+    if tc.get("name") != "press_sequence":
+        return False
+    btns = (tc.get("arguments") or {}).get("buttons") or []
+    return list(btns) == ["A"]
+
+
 def export_trajectories(
     *,
     db_paths: list[str | Path],
@@ -151,6 +161,8 @@ def export_trajectories(
     include_zero_delta_good: bool = True,
     require_prompt: bool = False,
     system_prompt_mode: str = "ram_only",
+    lookahead_k: int = 5,
+    max_press_a_ratio: float = 0.05,
 ) -> dict[str, int]:
     """Read turns from one or more SQLite DBs, filter, deduplicate, and write JSONL."""
     if fmt not in ("chatml", "sharegpt"):
@@ -168,10 +180,12 @@ def export_trajectories(
         "skipped_bad_outcome": 0,
         "skipped_empty_action": 0,
         "skipped_low_delta": 0,
+        "skipped_stuck_stretch": 0,
+        "skipped_press_a_cap": 0,
         "skipped_duplicate": 0,
     }
 
-    records: list[dict[str, Any]] = []
+    records_with_flag: list[tuple[bool, dict[str, Any]]] = []
     for db_p in db_paths:
         conn = sqlite3.connect(str(db_p))
         conn.row_factory = sqlite3.Row
@@ -186,7 +200,41 @@ def export_trajectories(
         finally:
             conn.close()
 
-        for row in rows:
+        # Precompute lookahead future score gain & stuck stretches per worker.
+        n_rows = len(rows)
+        max_future_gain: list[float] = [0.0] * n_rows
+        in_stuck_stretch: list[bool] = [False] * n_rows
+        streak_start = 0
+        for idx, row in enumerate(rows):
+            cur_wid = row["worker_id"]
+            cur_score = float(row["progress_score"] or 0.0)
+            best_future = 0.0
+            for j in range(idx + 1, min(n_rows, idx + 1 + max(0, lookahead_k))):
+                if rows[j]["worker_id"] != cur_wid:
+                    break
+                gain = float(rows[j]["progress_score"] or 0.0) - cur_score
+                if gain > best_future:
+                    best_future = gain
+            max_future_gain[idx] = best_future
+
+            if idx > 0:
+                prev = rows[idx - 1]
+                same_pos_act = (
+                    prev["worker_id"] == cur_wid
+                    and prev["map_id"] == row["map_id"]
+                    and prev["x"] == row["x"]
+                    and prev["y"] == row["y"]
+                    and prev["action_name"] == row["action_name"]
+                )
+                if not same_pos_act:
+                    streak_start = idx
+            if (idx - streak_start + 1) >= 3:
+                for k in range(streak_start, idx + 1):
+                    sd_k = float(rows[k]["score_delta"]) if has_extended else 0.0
+                    if sd_k <= 0.0 and max_future_gain[k] <= 0.0:
+                        in_stuck_stretch[k] = True
+
+        for idx, row in enumerate(rows):
             stats["total_rows"] += 1
             action_name = str(row["action_name"] or "")
             outcome = str(row["outcome"] or "")
@@ -204,22 +252,27 @@ def export_trajectories(
                 except json.JSONDecodeError:
                     tool_calls = []
 
-            if not tool_calls and action_name not in ("", "none"):
+            if not tool_calls and action_name not in ("", "none", "auto_advance"):
                 try:
                     args_obj = json.loads(row["action_args_json"] or "{}")
                 except json.JSONDecodeError:
                     args_obj = {}
                 tool_calls = [{"name": action_name, "arguments": args_obj if isinstance(args_obj, dict) else {}}]
 
-            if not tool_calls or action_name in ("", "none"):
+            if not tool_calls or action_name in ("", "none", "auto_advance"):
                 stats["skipped_empty_action"] += 1
                 continue
 
             score_delta = float(row["score_delta"]) if has_extended else 0.0
-            if score_delta < min_score_delta:
+            future_gain = max_future_gain[idx]
+            effective_delta = max(score_delta, future_gain)
+            if in_stuck_stretch[idx] and effective_delta <= 0.0:
+                stats["skipped_stuck_stretch"] += 1
+                continue
+            if effective_delta < min_score_delta:
                 stats["skipped_low_delta"] += 1
                 continue
-            if score_delta == 0.0 and not (include_zero_delta_good and action_name in GOOD_ZERO_DELTA_ACTIONS):
+            if effective_delta == 0.0 and not (include_zero_delta_good and action_name in GOOD_ZERO_DELTA_ACTIONS):
                 stats["skipped_low_delta"] += 1
                 continue
 
@@ -241,6 +294,7 @@ def export_trajectories(
                 continue
             seen_hashes.add(dedup_key)
 
+            is_press_a = _is_pure_press_a(tool_calls)
             if fmt == "chatml":
                 assistant_msg: dict[str, Any] = {
                     "role": "assistant",
@@ -250,22 +304,35 @@ def export_trajectories(
                         for tc in tool_calls
                     ],
                 }
-                records.append({
+                rec = {
                     "messages": [
                         {"role": "system", "content": sys_prompt},
                         {"role": "user", "content": prompt_text},
                         assistant_msg,
                     ]
-                })
+                }
             else:
-                records.append({
+                rec = {
                     "conversations": [
                         {"from": "system", "value": sys_prompt},
                         {"from": "human", "value": prompt_text},
                         {"from": "gpt", "value": _format_tool_calls_text(tool_calls, thought)},
                     ]
-                })
-            stats["exported"] += 1
+                }
+            records_with_flag.append((is_press_a, rec))
+
+    # Cap pure press_sequence(['A']) samples to a small share of the exported dataset.
+    non_a = [rec for is_a, rec in records_with_flag if not is_a]
+    only_a = [rec for is_a, rec in records_with_flag if is_a]
+    if max_press_a_ratio >= 0.0 and len(only_a) > 0:
+        max_allowed = max(1, int(len(non_a) * max_press_a_ratio)) if non_a else len(only_a)
+        if len(only_a) > max_allowed:
+            stats["skipped_press_a_cap"] = len(only_a) - max_allowed
+            only_a = only_a[:max_allowed]
+
+    kept_a_set = set(id(r) for r in only_a)
+    records = [rec for is_a, rec in records_with_flag if not is_a or id(rec) in kept_a_set]
+    stats["exported"] = len(records)
 
     with out_file.open("w", encoding="utf-8") as fh:
         for rec in records:

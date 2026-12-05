@@ -1770,6 +1770,119 @@ def test_play_agent_battle_macros() -> None:
     print("[PASS] PlayAgent battle_move & battle_run composite macro test")
 
 
+def test_swarm_teacher_and_exporter_improvements() -> None:
+    from export_training_data import export_trajectories
+    from fast_explorer import FastExplorerWorker, _dest_already_visited
+    from llm_client import GeminiClient
+    from play_agent import _is_poisoned_goal, _should_auto_advance, dispatch_agent_tool, run_single_turn
+    from pokemon_pearl_ram import PearlGameState
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mem = MemoryStore(Path(tmp) / "mem.sqlite", worker_id="vlm-0")
+        lib = GameLibrary(memory_store=mem)
+        mock = FakeMCPClient()
+        wd = ProgressWatchdog(mock, mem, savestate_dir=Path(tmp) / "ss", savestate_interval_sec=0)
+        try:
+            # 1. Shared outdoor visited/blocked tile pooling across map ids (334 <-> 342)
+            mem.record_visited_tile(334, 95, 852, turn=1)
+            mem.mark_blocked_tile(334, 96, 852)
+            visited_342, blocked_342 = mem.get_exploration_tiles(342, 94, 852, swarm=True)
+            assert (95, 852) in visited_342, "Outdoor visited tile should pool across map ids"
+            assert (96, 852) in blocked_342, "Outdoor blocked tile should pool across map ids"
+            assert _dest_already_visited(301, {342}), "Route 201 header id 301 should match visited Route 201 id 342"
+
+            # 2. FastExplorer (map, action, outcome) cycle ban
+            fe = FastExplorerWorker(mock, None, None, lib, mem, wd)
+            for t in range(1, 5):
+                fe._record_action_cycle(342, "enter_warp", "warp(80,840)->Route 201", t)
+            assert fe._is_action_banned(342, "enter_warp", "warp(80,840)->Route 201", 6)
+
+            # 3. Auto-advance non-choice dialogue vs calling LLM on Yes/No prompt
+            dlg_st = PearlGameState(game_loaded=True, ui_state="dialogue", dialogue_text="Hello there!", can_move=False)
+            assert _should_auto_advance(dlg_st, mem) == ["A"]
+            yn_st = PearlGameState(game_loaded=True, ui_state="dialogue", dialogue_text="Learn Tackle? Yes / No", can_move=False)
+            assert _should_auto_advance(yn_st, mem) is None
+
+            # 4. Sinnoh milestone geography guard in update_goal
+            r201_st = PearlGameState(
+                game_loaded=True, ui_state="overworld",
+                overworld={"map_id": 342, "map_name": "Route 201", "x": 110, "y": 852, "badges": []},
+                can_move=True,
+            )
+            assert _is_poisoned_goal("Head west through Route 201 to reach Sandgem Town.", "Walk west", state=r201_st)
+            ug_res = dispatch_agent_tool(
+                "update_goal",
+                {"current_goal": "Head west through Route 201 to Sandgem Town.", "sub_goal": "Walk west"},
+                macros=None, library=lib, memory=mem, state=r201_st, turn_num=1,  # type: ignore[arg-type]
+            )
+            assert ug_res.get("rejected") is True and "EAST" in (ug_res.get("suggested_milestone") or "")
+
+            # 5. Gemini 3+ thinkingConfig + thought extraction
+            gem = GeminiClient(api_key="test-key")
+            gem_payloads: list[dict[str, Any]] = []
+
+            def _fake_gem(url: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+                gem_payloads.append(payload)
+                return {
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [
+                                {"text": "Route 201 leads east to Sandgem.", "thought": True},
+                                {"text": "Moving east."},
+                                {"functionCall": {"name": "explore_direction", "args": {"direction": "Right"}}},
+                            ]
+                        },
+                    }]
+                }
+
+            gem._post_json = _fake_gem  # type: ignore[method-assign]
+            gres = gem.chat(model="gemini-3.5-flash-lite", messages=[{"role": "user", "content": "hi"}], think=True)
+            assert gem_payloads[0]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low", "includeThoughts": True}
+            assert "Route 201 leads east" in gres["message"]["thinking"]
+
+            # 6. Exporter lookahead scoring, stuck-stretch drop, and press_A cap
+            for t in range(1, 5):
+                # Stuck stretch at same pos/action with no future gain -> should be dropped
+                mem.record_turn(
+                    t, 342, 123, 853, "overworld", 100.0, "explore_direction", {"direction": "Left"},
+                    'explore_direction={"steps_completed":0}', prompt_text=f"P{t}",
+                    tool_calls=[{"name": "explore_direction", "arguments": {"direction": "Left"}}], score_delta=0.0,
+                )
+            # Zero-delta turn followed by a +10 score gain within lookahead_k=5 -> should be KEPT
+            mem.record_turn(
+                5, 342, 124, 853, "overworld", 100.0, "move_steps", {"direction": "Right"},
+                'move_steps={"steps_completed":1}', prompt_text="P5",
+                tool_calls=[{"name": "move_steps", "arguments": {"direction": "Right"}}], score_delta=0.0,
+            )
+            mem.record_turn(
+                6, 342, 125, 853, "overworld", 110.0, "move_steps", {"direction": "Right"},
+                'move_steps={"steps_completed":1}', prompt_text="P6",
+                tool_calls=[{"name": "move_steps", "arguments": {"direction": "Right"}}], score_delta=10.0,
+            )
+            # Many pure press_A turns -> should be capped
+            for t in range(7, 17):
+                mem.record_turn(
+                    t, 342, 125 + t, 853, "dialogue", 110.0, "press_sequence", {"buttons": ["A"]},
+                    'press_sequence={"pressed":["A"]}', prompt_text=f"P{t}",
+                    tool_calls=[{"name": "press_sequence", "arguments": {"buttons": ["A"]}}], score_delta=0.0,
+                )
+            out_jsonl = Path(tmp) / "train.jsonl"
+            estats = export_trajectories(
+                db_paths=[Path(tmp) / "mem.sqlite"],
+                output_path=out_jsonl,
+                require_prompt=True,
+                lookahead_k=2,
+                max_press_a_ratio=0.05,
+            )
+            assert estats["skipped_stuck_stretch"] == 3, f"Expected 3 stuck rows skipped, got {estats}"
+            assert estats["skipped_press_a_cap"] >= 8, f"Expected press_A cap to drop extras, got {estats}"
+            assert estats["exported"] == 4, f"Expected 4 exported, got {estats}"
+        finally:
+            mem.close()
+    print("[PASS] Swarm, teacher, Gemini thinking & exporter improvements test")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -1790,6 +1903,7 @@ def main() -> int:
     test_swarm_diversity_and_border_logging()
     test_bag_pokedex_and_terrain_grid_ram()
     test_play_agent_battle_macros()
+    test_swarm_teacher_and_exporter_improvements()
     return 0
 
 

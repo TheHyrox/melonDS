@@ -406,6 +406,16 @@ def dispatch_agent_tool(
             res["defender_name"] = mon["name"]
         return res
     if name == "update_goal":
+        cur_g = str(args.get("current_goal") or "")
+        sub_g = str(args.get("sub_goal") or "")
+        if _is_poisoned_goal(cur_g, sub_g, state=state):
+            hint = _milestone_hint(state)
+            return {
+                "rejected": True,
+                "reason": "goal_conflicts_with_sinnoh_geography_or_meta_loop",
+                "suggested_milestone": hint,
+                **memory.get_scratchpad(),
+            }
         return memory.update_goal(
             current_goal=args.get("current_goal"),
             sub_goal=args.get("sub_goal"),
@@ -442,6 +452,8 @@ def dispatch_agent_tool(
                 break
         opp_before = (state.battle or {}).get("opponent") if state.battle else None
         prev_opp_hp = int(opp_before["hp"]) if (opp_before and "hp" in opp_before) else None
+        party_before = getattr(state, "party", None) or []
+        prev_own_hp = int(party_before[0]["hp"]) if (party_before and "hp" in party_before[0]) else None
         fight_xy = ((state.battle or {}).get("options") or {}).get("FIGHT") or {"x": 128, "y": 96}
         macros.press_sequence(["B", "B", "A", "A"], hold_frames=4, delay_frames=6)
         macros._sleep_frames(15)
@@ -450,21 +462,44 @@ def dispatch_agent_tool(
         macros.tap_screen(tx, ty, hold_frames=6)
         macros._sleep_frames(20)
         macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=10)
-        # Wait for attack animation + HP drain / text boxes before returning so the teacher doesn't waste API calls.
+        # Wait for the full turn (attack animation, HP drain, enemy counterattack, text boxes) to settle.
         after = macros.ram.read_state()
-        for _ in range(4):
+        battle_messages: list[str] = []
+        quiet_polls = 0
+        for _ in range(10):
+            dlg = str(getattr(after, "dialogue_text", "") or "").strip()
+            if dlg and (not battle_messages or battle_messages[-1] != dlg[:100]):
+                battle_messages.append(dlg[:100])
             opp_after = (after.battle or {}).get("opponent") if after.battle else None
             cur_opp_hp = int(opp_after["hp"]) if (opp_after and "hp" in opp_after) else None
-            if after.ui_state != "battle" or cur_opp_hp != prev_opp_hp or cur_opp_hp == 0:
+            party_after = getattr(after, "party", None) or []
+            cur_own_hp = int(party_after[0]["hp"]) if (party_after and "hp" in party_after[0]) else None
+            if after.ui_state != "battle" or cur_opp_hp == 0:
                 break
-            macros._sleep_frames(35)
-            macros.press_sequence(["A"], hold_frames=4, delay_frames=8)
+            hp_changed = (cur_opp_hp != prev_opp_hp) or (cur_own_hp != prev_own_hp)
+            if hp_changed and not dlg:
+                quiet_polls += 1
+                if quiet_polls >= 2:
+                    break
+            else:
+                quiet_polls = 0
+            macros._sleep_frames(25)
+            if dlg or after.ui_state == "dialogue":
+                macros.press_sequence(["A"], hold_frames=4, delay_frames=8)
             after = macros.ram.read_state()
         opp_after = (after.battle or {}).get("opponent") if after.battle else None
+        cur_opp_hp = int(opp_after["hp"]) if (opp_after and "hp" in opp_after) else None
+        party_after = getattr(after, "party", None) or []
+        cur_own_hp = int(party_after[0]["hp"]) if (party_after and "hp" in party_after[0]) else None
         return {
             "used_move_slot": slot,
             "ui_state": after.ui_state,
-            "opp_hp": int(opp_after["hp"]) if (opp_after and "hp" in opp_after) else None,
+            "can_move": after.can_move,
+            "opp_hp": cur_opp_hp,
+            "damage_dealt": (prev_opp_hp - cur_opp_hp) if (prev_opp_hp is not None and cur_opp_hp is not None) else None,
+            "own_hp": cur_own_hp,
+            "own_hp_lost": (prev_own_hp - cur_own_hp) if (prev_own_hp is not None and cur_own_hp is not None) else None,
+            "battle_messages": battle_messages[-4:],
         }
     if name == "battle_run":
         run_xy = ((state.battle or {}).get("options") or {}).get("RUN") or {"x": 210, "y": 160}
@@ -478,8 +513,36 @@ def dispatch_agent_tool(
     raise ValueError(f"Unknown agent tool: {name}")
 
 
-def _is_poisoned_goal(current_goal: str, sub_goal: str) -> bool:
-    """Detect meta/warp-debugging goals that trap the VLM in coordinate loops."""
+# Sinnoh progression milestones keyed by (max_badges, map_prefixes) -> (objective, wrong_dirs)
+SINNOH_MILESTONES: list[tuple[int, tuple[str, ...], str, tuple[str, ...]]] = [
+    (0, ("Twinleaf Town", "Twinleaf House", "Player's House", "Rival's House"),
+     "Exit Twinleaf Town heading NORTH (Up) to Route 201.", ("south",)),
+    (0, ("Route 201", "Lake Verity"),
+     "Walk EAST (Right) on Route 201 to reach Sandgem Town (West is Lake Verity, a dead end after the starter).", ("west",)),
+    (0, ("Sandgem Town", "Professor Rowan's Lab"),
+     "Visit Professor Rowan's Lab / Poké Mart in Sandgem Town, then head NORTH (Up) onto Route 202.", ("south",)),
+    (0, ("Route 202",),
+     "Push NORTH (Up) through Route 202 to reach Jubilife City.", ("south",)),
+    (0, ("Jubilife City", "Jubilife TV", "Trainers' School", "Pokétch Co."),
+     "Get the Pokétch in Jubilife City, then head EAST (Right) to Route 203 -> Oreburgh Gate -> Oreburgh City.", ("west",)),
+    (0, ("Route 203", "Oreburgh Gate"),
+     "Head EAST (Right) through Route 203 and Oreburgh Gate to reach Oreburgh City (1st Gym).", ("west",)),
+]
+
+
+def _milestone_hint(state: PearlGameState | None) -> str | None:
+    if state is None or not state.game_loaded:
+        return None
+    badges = len(state.overworld.get("badges") or [])
+    mname = str(state.overworld.get("map_name") or "")
+    for max_b, prefixes, obj, _ in SINNOH_MILESTONES:
+        if badges <= max_b and any(mname.startswith(p) for p in prefixes):
+            return obj
+    return None
+
+
+def _is_poisoned_goal(current_goal: str, sub_goal: str, state: PearlGameState | None = None) -> bool:
+    """Detect meta/warp-debugging goals or wrong Sinnoh compass directions that trap the VLM."""
     combined = f"{current_goal} {sub_goal}".lower()
     poison_markers = (
         "warp offset",
@@ -497,7 +560,72 @@ def _is_poisoned_goal(current_goal: str, sub_goal: str) -> bool:
         return True
     if re.search(r"\(\s*\d+\s*,\s*\d+\s*\)", current_goal or ""):
         return True
+    # Reject known impossible Sinnoh geography (e.g. heading West from Route 201 to Sandgem Town).
+    if ("sandgem" in combined or "route 201" in combined) and "west" in combined:
+        return True
+    if ("jubilife" in combined or "route 202" in combined) and "south" in combined:
+        return True
+    if ("oreburgh" in combined or "route 203" in combined) and "west" in combined:
+        return True
+    if state is not None and state.game_loaded:
+        badges = len(state.overworld.get("badges") or [])
+        mname = str(state.overworld.get("map_name") or "")
+        for max_b, prefixes, _, bad_dirs in SINNOH_MILESTONES:
+            if badges <= max_b and any(mname.startswith(p) for p in prefixes):
+                if any(bd in combined for bd in bad_dirs) and ("exit" in combined or "reach" in combined or "head" in combined):
+                    return True
     return False
+
+
+def _facing_tile_summary(state: PearlGameState, memory: MemoryStore) -> str:
+    """Describe what sits on the tile immediately in front of the player."""
+    if not state.game_loaded or state.ui_state != "overworld":
+        return "n/a"
+    from action_macros import VALID_DIRECTIONS
+    facing = str(state.overworld.get("facing") or "Down")
+    dx, dy = VALID_DIRECTIONS.get(facing, (0, 1))
+    fx = int(state.overworld.get("x", 0)) + dx
+    fy = int(state.overworld.get("y", 0)) + dy
+    for npc in state.map_events.get("npcs") or []:
+        if int(npc["x"]) == fx and int(npc["y"]) == fy:
+            return f"npc:#{npc['id']}"
+    for w in state.map_events.get("warps") or []:
+        if int(w["x"]) == fx and int(w["y"]) == fy:
+            return f"warp:{w.get('dest_map_name', w['dest_map_id'])}"
+    for it in state.map_events.get("interactables") or []:
+        if int(it["x"]) == fx and int(it["y"]) == fy:
+            return "interactable"
+    mid = int(state.overworld.get("map_id", 0))
+    if (fx, fy) in memory.get_blocked_tiles(mid):
+        return "blocked"
+    return "open"
+
+
+def _attach_post_action_state(
+    res: Any,
+    *,
+    macros: ActionMacros,
+    memory: MemoryStore,
+) -> Any:
+    """Augment tool result with post-action ui_state, can_move, dialogue_text, and facing_tile."""
+    if not isinstance(res, dict) or not hasattr(macros, "ram") or macros.ram is None:
+        return res
+    if "ui_state" in res and "can_move" in res:
+        return res
+    try:
+        after = macros.ram.read_state()
+    except Exception:
+        return res
+    if not getattr(after, "game_loaded", False):
+        return res
+    res.setdefault("ui_state", after.ui_state)
+    res.setdefault("can_move", after.can_move)
+    if after.ui_state == "overworld":
+        res.setdefault("facing_tile", _facing_tile_summary(after, memory))
+    dlg = str(getattr(after, "dialogue_text", "") or "").strip()
+    if dlg:
+        res.setdefault("dialogue_text", dlg[:120])
+    return res
 
 
 def _summarize_action_entry(entry: dict[str, Any]) -> str:
@@ -747,6 +875,10 @@ def build_turn_prompt(
                 f"[HINT: Exit this indoor room via enter_warp(x={exit_w['x']}, y={exit_w['y']}) toward {exit_w.get('dest_map_name', exit_w['dest_map_id'])}!]",
             ])
 
+    milestone = _milestone_hint(state)
+    if milestone and state.game_loaded and state.ui_state == "overworld":
+        lines.extend(["", f"## Story Milestone Hint\n- {milestone}"])
+
     lines.extend(["", "Inspect the screenshot and RAM state above, then call the best tool(s) to advance."])
     return "\n".join(lines)
 
@@ -946,6 +1078,160 @@ def _record_overworld_warps(state: PearlGameState, memory: MemoryStore) -> None:
         )
 
 
+def _is_choice_prompt(dialogue_text: str) -> bool:
+    low = (dialogue_text or "").lower()
+    if not low.strip():
+        return False
+    return "?" in low or any(
+        kw in low for kw in ("yes", "no", "which", "choose", "forget", "learn", "nickname", "switch", "next pokemon")
+    )
+
+
+def _should_auto_advance(state: PearlGameState, memory: MemoryStore) -> list[str] | None:
+    """Return button sequence to auto-advance non-choice dialogue/cutscenes/battle text without calling LLM."""
+    if not state.game_loaded:
+        return None
+    recent = memory.get_scratchpad().get("last_actions") or []
+    auto_streak = 0
+    for a in reversed(recent):
+        if a.get("action") == "auto_advance":
+            auto_streak += 1
+        else:
+            break
+    if auto_streak >= 10:
+        return None
+
+    if state.ui_state in ("dialogue", "cutscene_or_locked", "title_or_intro"):
+        if state.ui_state == "dialogue" and _is_choice_prompt(getattr(state, "dialogue_text", "")):
+            return None
+        return ["A"]
+
+    if state.ui_state == "battle":
+        opp = (state.battle or {}).get("opponent")
+        opp_hp = int(opp["hp"]) if (opp and "hp" in opp) else None
+        if opp_hp is None or opp_hp == 0:
+            if _is_choice_prompt(getattr(state, "dialogue_text", "")):
+                return None
+            return ["A", "A"]
+
+    return None
+
+
+def _extract_tool_calls(resp: dict[str, Any], native_tools: bool) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+    amsg = resp.get("message", {})
+    cnt = amsg.get("content", "") or ""
+    raw_tc = amsg.get("tool_calls") or []
+    calls: list[dict[str, Any]] = []
+    if native_tools and raw_tc:
+        for tc in raw_tc:
+            fn = tc.get("function", {})
+            fn_args = fn.get("arguments") or {}
+            if isinstance(fn_args, str):
+                try:
+                    fn_args = json.loads(fn_args)
+                except json.JSONDecodeError:
+                    fn_args = {}
+            calls.append({"name": fn.get("name", ""), "arguments": fn_args})
+    else:
+        calls = parse_prompt_tool_calls(cnt)
+    return calls, amsg, cnt
+
+
+def _run_best_of_n_branch(
+    *,
+    turn: int,
+    branch_n: int,
+    ollama: OllamaClient,
+    mcp: Any,
+    ram_reader: PokemonPearlRAMReader,
+    macros: ActionMacros,
+    library: GameLibrary,
+    memory: MemoryStore,
+    watchdog: ProgressWatchdog,
+    model: str,
+    native_tools: bool,
+    messages: list[dict[str, Any]],
+    ollama_tools: list[dict[str, Any]] | None,
+    think: bool | None,
+    num_ctx: int,
+    num_predict: int,
+    state: PearlGameState,
+) -> tuple[list[dict[str, Any]], dict[str, Any], str, float] | None:
+    """Sample `branch_n` candidate actions from savestate root, step each, and keep the highest-scoring branch."""
+    sdir = getattr(watchdog, "savestate_dir", None)
+    if not sdir:
+        return None
+    sdir_p = Path(sdir)
+    sdir_p.mkdir(parents=True, exist_ok=True)
+    root_path = sdir_p / "_branch_root.ml1"
+    try:
+        save_res = mcp.call_tool("save_state", {"path": str(root_path)})
+        if save_res.get("isError") or not root_path.is_file():
+            return None
+    except Exception:
+        return None
+
+    best_tuple: tuple[float, list[dict[str, Any]], dict[str, Any], str, Path] | None = None
+    seen_sigs: set[str] = set()
+    for bi in range(branch_n):
+        if bi > 0:
+            try:
+                mcp.call_tool("load_state", {"path": str(root_path)})
+            except Exception:
+                break
+        temp = 0.2 if bi == 0 else 0.7
+        try:
+            if isinstance(ollama, GeminiClient):
+                resp = ollama.chat(
+                    model=model, messages=messages, tools=ollama_tools,
+                    think=think, num_ctx=num_ctx, num_predict=num_predict, temperature=temp,
+                )
+            else:
+                resp = ollama.chat(
+                    model=model, messages=messages, tools=ollama_tools,
+                    think=think, num_ctx=num_ctx, num_predict=num_predict,
+                )
+        except Exception:
+            continue
+        calls, amsg, cnt = _extract_tool_calls(resp, native_tools)
+        if not calls:
+            continue
+        sig = json.dumps(calls[:1], sort_keys=True)
+        if sig in seen_sigs and bi > 0:
+            continue
+        seen_sigs.add(sig)
+        c0 = calls[0]
+        try:
+            dispatch_agent_tool(
+                c0["name"], dict(c0.get("arguments") or {}),
+                macros=macros, library=library, memory=memory, state=state, turn_num=turn,
+            )
+            after = ram_reader.read_state()
+            b_score = watchdog.compute_progress_score(after)
+        except Exception:
+            b_score = -1.0
+        b_save = sdir_p / f"_branch_{bi}.ml1"
+        try:
+            mcp.call_tool("save_state", {"path": str(b_save)})
+        except Exception:
+            pass
+        if best_tuple is None or b_score > best_tuple[0]:
+            best_tuple = (b_score, calls, amsg, cnt, b_save)
+
+    if best_tuple is None:
+        try:
+            mcp.call_tool("load_state", {"path": str(root_path)})
+        except Exception:
+            pass
+        return None
+    try:
+        if best_tuple[4].is_file():
+            mcp.call_tool("load_state", {"path": str(best_tuple[4])})
+    except Exception:
+        pass
+    return best_tuple[1], best_tuple[2], best_tuple[3], best_tuple[0]
+
+
 def run_single_turn(
     *,
     turn: int,
@@ -965,6 +1251,8 @@ def run_single_turn(
     num_predict: int = 2048,
     vis_html_path: str | Path | None = None,
     verbose: bool = False,
+    escalate_model: str | None = None,
+    branch_n: int = 1,
 ) -> dict[str, Any]:
     """Execute one complete Perceive -> Watchdog -> (Reflect) -> Think -> Act -> Record turn."""
     state = ram_reader.read_state()
@@ -988,66 +1276,129 @@ def run_single_turn(
     log_dialogue_if_present(state, memory, turn)
     _record_overworld_warps(state, memory)
 
-    # Auto-rollback if trapped for >= 30 turns with repeated blocked/obstacle/cutscene failures.
-    if watchdog.turns_since_progress >= 30:
+    # Auto-rollback if trapped for >= 30 turns (or same_pos_streak >= 15) with repeated blocked/obstacle/cutscene failures.
+    if watchdog.turns_since_progress >= 30 or watchdog.same_pos_streak >= 15:
         last_actions = memory.get_scratchpad().get("last_actions") or []
         recent_10 = last_actions[-10:]
         recent_5 = last_actions[-5:]
-        _stuck_markers = ("blocked_all_sides", "too_many_obstacles", "no_path_found", "not_in_overworld:cutscene_or_locked")
+        _stuck_markers = ("blocked_all_sides", "too_many_obstacles", "no_path_found", "not_in_overworld:cutscene_or_locked", "cannot_move_in_state:")
         if (
-            len(recent_5) >= 5
-            and not any(a.get("action") == "load_state" for a in recent_10)
-            and all(any(m in str(a.get("outcome", "")) for m in _stuck_markers) for a in recent_5)
+            not any(a.get("action") == "load_state" for a in recent_10)
+            and (
+                watchdog.same_pos_streak >= 15
+                or (len(recent_5) >= 5 and all(any(m in str(a.get("outcome", "")) for m in _stuck_markers) for a in recent_5))
+            )
         ):
-            sdir = getattr(watchdog, "savestate_dir", None)
-            if sdir and Path(sdir).is_dir():
-                rings = sorted(Path(sdir).glob("ring_*.ml1"), key=lambda p: p.stat().st_mtime, reverse=True)
-                if rings:
-                    ring_path = rings[(turn // 10) % len(rings)]
+            # Go-Explore: prefer shared best_checkpoint.ml1 if it has a higher score than local best.
+            rb_target: Path | None = None
+            cdir = getattr(watchdog, "_checkpoint_dir", None)
+            if cdir and Path(cdir).is_dir():
+                bckpt = Path(cdir) / "best_checkpoint.ml1"
+                bmeta = Path(cdir) / "best_checkpoint.json"
+                if bckpt.is_file() and bckpt.stat().st_size > 0 and bmeta.is_file():
                     try:
-                        rb_res = mcp.call_tool("load_state", {"path": str(ring_path)})
-                        if not rb_res.get("isError"):
-                            if hasattr(watchdog, "on_rollback"):
-                                watchdog.on_rollback()
-                            rb_out = f"stuck_rollback:{ring_path.name}"
-                            memory.record_action(turn, "load_state", {"path": str(ring_path)}, rb_out)
-                            cur_map = state.overworld.get("map_id") if state.game_loaded else None
-                            cur_x = state.overworld.get("x") if state.game_loaded else None
-                            cur_y = state.overworld.get("y") if state.game_loaded else None
-                            memory.record_turn(
-                                turn=turn,
-                                map_id=cur_map,
-                                x=cur_x,
-                                y=cur_y,
-                                ui_state=state.ui_state,
-                                progress_score=tick.progress_score,
-                                action_name="load_state",
-                                action_args={"path": str(ring_path)},
-                                outcome=rb_out,
-                            )
-                            return {
-                                "turn": turn,
-                                "ui_state": state.ui_state,
-                                "progress_score": tick.progress_score,
-                                "turns_since_progress": watchdog.turns_since_progress,
-                                "stuck_alert": True,
-                                "reflection": None,
-                                "actions": [{"name": "load_state", "arguments": {"path": str(ring_path)}}],
-                                "outcome": rb_out,
-                            }
+                        bscore = float(json.loads(bmeta.read_text(encoding="utf-8")).get("best_score", -1.0))
+                        if bscore > watchdog.best_score:
+                            rb_target = bckpt
                     except Exception:
                         pass
+            if rb_target is None:
+                sdir = getattr(watchdog, "savestate_dir", None)
+                if sdir and Path(sdir).is_dir():
+                    rings = sorted(Path(sdir).glob("ring_*.ml1"), key=lambda p: p.stat().st_mtime, reverse=True)
+                    if rings:
+                        rb_target = rings[(turn // 10) % len(rings)]
+            if rb_target is not None:
+                try:
+                    rb_res = mcp.call_tool("load_state", {"path": str(rb_target)})
+                    if not rb_res.get("isError"):
+                        if hasattr(watchdog, "on_rollback"):
+                            watchdog.on_rollback()
+                        rb_out = f"stuck_rollback:{rb_target.name}"
+                        memory.record_action(turn, "load_state", {"path": str(rb_target)}, rb_out)
+                        cur_map = state.overworld.get("map_id") if state.game_loaded else None
+                        cur_x = state.overworld.get("x") if state.game_loaded else None
+                        cur_y = state.overworld.get("y") if state.game_loaded else None
+                        memory.record_turn(
+                            turn=turn,
+                            map_id=cur_map,
+                            x=cur_x,
+                            y=cur_y,
+                            ui_state=state.ui_state,
+                            progress_score=tick.progress_score,
+                            action_name="load_state",
+                            action_args={"path": str(rb_target)},
+                            outcome=rb_out,
+                        )
+                        return {
+                            "turn": turn,
+                            "ui_state": state.ui_state,
+                            "progress_score": tick.progress_score,
+                            "turns_since_progress": watchdog.turns_since_progress,
+                            "stuck_alert": True,
+                            "reflection": None,
+                            "actions": [{"name": "load_state", "arguments": {"path": str(rb_target)}}],
+                            "outcome": rb_out,
+                        }
+                except Exception:
+                    pass
+
+    # Auto-advance non-choice dialogue, cutscenes, and battle intro/victory text without calling the LLM.
+    auto_btns = _should_auto_advance(state, memory)
+    if auto_btns is not None:
+        ares = macros.press_sequence(auto_btns, hold_frames=4, delay_frames=6)
+        aout = f"auto_advance={json.dumps(ares, separators=(',', ':'))}"
+        memory.record_action(turn, "auto_advance", {"buttons": auto_btns}, aout)
+        cur_map = state.overworld.get("map_id") if state.game_loaded else None
+        cur_x = state.overworld.get("x") if state.game_loaded else None
+        cur_y = state.overworld.get("y") if state.game_loaded else None
+        memory.record_turn(
+            turn=turn,
+            map_id=cur_map,
+            x=cur_x,
+            y=cur_y,
+            ui_state=state.ui_state,
+            progress_score=tick.progress_score,
+            action_name="auto_advance",
+            action_args={"buttons": auto_btns},
+            outcome=aout,
+            prompt_text="",  # Empty prompt_text so --require-prompt excludes routine text advances.
+            score_delta=tick.score_delta,
+            model_name=model,
+            profile_id=getattr(ram_reader.profile, "profile_id", "pearl_usa_rev5"),
+        )
+        if verbose:
+            sys.stderr.write(f"[T{turn}] auto_advance({auto_btns}) -> {aout[:160]}\n")
+        return {
+            "turn": turn,
+            "ui_state": state.ui_state,
+            "progress_score": tick.progress_score,
+            "turns_since_progress": watchdog.turns_since_progress,
+            "stuck_alert": tick.stuck_alert is not None,
+            "reflection": None,
+            "actions": [{"name": "press_sequence", "arguments": {"buttons": auto_btns}}],
+            "outcome": aout,
+        }
+
+    # Escalate to a stronger teacher model when stuck, and force reflection on same_pos_streak == 8.
+    active_model = model
+    if escalate_model and (watchdog.turns_since_progress >= 12 or watchdog.same_pos_streak >= 8):
+        active_model = escalate_model
+
+    refl_trigger = tick.reflection_trigger
+    if not refl_trigger and watchdog.same_pos_streak == 8:
+        refl_trigger = "stuck_same_pos"
 
     reflection_result = None
-    if tick.reflection_trigger:
+    if refl_trigger:
         reflection_result = run_reflection(
             turn=turn,
-            trigger=tick.reflection_trigger,
+            trigger=refl_trigger,
             state=state,
             ollama=ollama,
             mcp=mcp,
             memory=memory,
-            model=model,
+            model=active_model,
             think=think,
             num_ctx=num_ctx,
             num_predict=num_predict,
@@ -1085,45 +1436,59 @@ def run_single_turn(
     ]
 
     ollama_tools = mcp_tools_to_ollama(AGENT_TOOLS) if native_tools else None
-    resp = ollama.chat(
-        model=model,
-        messages=messages,
-        tools=ollama_tools,
-        think=think,
-        num_ctx=num_ctx,
-        num_predict=num_predict,
-    )
-    def _extract_calls(r: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
-        amsg = r.get("message", {})
-        cnt = amsg.get("content", "") or ""
-        raw_tc = amsg.get("tool_calls") or []
-        calls: list[dict[str, Any]] = []
-        if native_tools and raw_tc:
-            for tc in raw_tc:
-                fn = tc.get("function", {})
-                fn_args = fn.get("arguments") or {}
-                if isinstance(fn_args, str):
-                    try:
-                        fn_args = json.loads(fn_args)
-                    except json.JSONDecodeError:
-                        fn_args = {}
-                calls.append({"name": fn.get("name", ""), "arguments": fn_args})
-        else:
-            calls = parse_prompt_tool_calls(cnt)
-        return calls, amsg, cnt
-
-    parsed_calls, assistant_msg, content = _extract_calls(resp)
-    if not parsed_calls and resp.get("done_reason") == "length":
-        terse_msg = {"role": "user", "content": user_prompt + "\n\nRespond IMMEDIATELY with a single tool call. No long reasoning."}
-        resp = ollama.chat(
-            model=model,
-            messages=[{"role": "system", "content": sys_content}, terse_msg],
-            tools=ollama_tools,
-            think=think,
-            num_ctx=num_ctx,
-            num_predict=num_predict,
+    used_branching = False
+    if (
+        branch_n > 1
+        and state.game_loaded
+        and state.ui_state in ("overworld", "battle")
+        and (watchdog.same_pos_streak >= 2 or watchdog.turns_since_progress >= 4)
+    ):
+        branch_res = _run_best_of_n_branch(
+            turn=turn, branch_n=branch_n, ollama=ollama, mcp=mcp, ram_reader=ram_reader,
+            macros=macros, library=library, memory=memory, watchdog=watchdog,
+            model=active_model, native_tools=native_tools, messages=messages,
+            ollama_tools=ollama_tools, think=think, num_ctx=num_ctx,
+            num_predict=num_predict, state=state,
         )
-        parsed_calls, assistant_msg, content = _extract_calls(resp)
+        if branch_res is not None:
+            parsed_calls, assistant_msg, content, branch_score = branch_res
+            used_branching = True
+
+    if not used_branching:
+        try:
+            resp = ollama.chat(
+                model=active_model,
+                messages=messages,
+                tools=ollama_tools,
+                think=think,
+                num_ctx=num_ctx,
+                num_predict=num_predict,
+            )
+        except Exception:
+            if active_model != model:
+                active_model = model
+                resp = ollama.chat(
+                    model=model,
+                    messages=messages,
+                    tools=ollama_tools,
+                    think=think,
+                    num_ctx=num_ctx,
+                    num_predict=num_predict,
+                )
+            else:
+                raise
+        parsed_calls, assistant_msg, content = _extract_tool_calls(resp, native_tools)
+        if not parsed_calls and resp.get("done_reason") == "length":
+            terse_msg = {"role": "user", "content": user_prompt + "\n\nRespond IMMEDIATELY with a single tool call. No long reasoning."}
+            resp = ollama.chat(
+                model=active_model,
+                messages=[{"role": "system", "content": sys_content}, terse_msg],
+                tools=ollama_tools,
+                think=think,
+                num_ctx=num_ctx,
+                num_predict=num_predict,
+            )
+            parsed_calls, assistant_msg, content = _extract_tool_calls(resp, native_tools)
 
     outcomes: list[str] = []
     last_action_name = "none"
@@ -1358,15 +1723,27 @@ def run_single_turn(
             last_action_name = tname
             last_action_args = targs
             try:
-                res = dispatch_agent_tool(
-                    tname,
-                    targs,
-                    macros=macros,
-                    library=library,
-                    memory=memory,
-                    state=state,
-                    turn_num=turn,
-                )
+                if used_branching:
+                    # First action of winning branch was already executed during branching.
+                    res = {"branched": True, "branch_score": branch_score, "action": tname}
+                    _attach_post_action_state(res, macros=macros, memory=memory)
+                    used_branching = False
+                else:
+                    res = dispatch_agent_tool(
+                        tname,
+                        targs,
+                        macros=macros,
+                        library=library,
+                        memory=memory,
+                        state=state,
+                        turn_num=turn,
+                    )
+                    if tname in (
+                        "move_steps", "explore_direction", "navigate_to", "enter_warp",
+                        "talk_npc", "press_sequence", "tap_screen", "wait_seconds",
+                        "switch_pokemon", "battle_move", "battle_run",
+                    ):
+                        _attach_post_action_state(res, macros=macros, memory=memory)
                 if (
                     tname in ("move_steps", "explore_direction", "navigate_to")
                     and isinstance(res, dict)
@@ -1433,7 +1810,7 @@ def run_single_turn(
         assistant_thought=(assistant_msg.get("thinking") or content or "")[:1500],
         tool_calls=parsed_calls[:3],
         score_delta=tick.score_delta,
-        model_name=model,
+        model_name=active_model,
         profile_id=getattr(ram_reader.profile, "profile_id", "pearl_usa_rev5"),
     )
 
@@ -1472,6 +1849,8 @@ def main() -> int:
     parser.add_argument("--num-predict", type=int, default=4096, help="Max tokens per Ollama response (keep >=2048 for thinking VLMs).")
     parser.add_argument("--tool-mode", choices=["auto", "native", "prompt"], default="auto")
     parser.add_argument("--think", action="store_true")
+    parser.add_argument("--escalate-model", default=os.environ.get("ESCALATE_MODEL", ""), help="Stronger model to call when stuck.")
+    parser.add_argument("--branch-n", type=int, default=1, help="Best-of-N savestate branching on stuck/decision turns.")
     parser.add_argument("--profile", help="GameProfile ID (e.g. pearl_usa_rev5, auto) or JSON file overriding offsets.")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
@@ -1512,7 +1891,14 @@ def main() -> int:
                 pass
         caps = ollama.get_capabilities(args.model)
         native_tools = ("tools" in caps) if args.tool_mode == "auto" else (args.tool_mode == "native")
-        think_param: bool | None = (True if args.think else False) if "thinking" in caps else None
+        is_gemini = args.provider == "gemini" or "gemini" in args.model.lower()
+        if is_gemini:
+            think_param: bool | None = True
+        else:
+            think_param = (True if args.think else False) if "thinking" in caps else None
+        escalate_model = args.escalate_model.strip() or (
+            args.model.replace("-lite", "") if "-lite" in args.model else None
+        )
 
         ram_reader = PokemonPearlRAMReader(mcp, library=library, profile=profile)
         macros = ActionMacros(mcp, ram_reader, memory, frame_sleep=0.004 if args.fast_forward else 1.0 / 60.0)
@@ -1553,6 +1939,8 @@ def main() -> int:
                     num_predict=args.num_predict,
                     vis_html_path=args.vis_html,
                     verbose=args.verbose,
+                    escalate_model=escalate_model,
+                    branch_n=max(1, int(args.branch_n)),
                 )
                 print(
                     f"[Turn {info['turn']}] ui={info['ui_state']} score={info['progress_score']} "
