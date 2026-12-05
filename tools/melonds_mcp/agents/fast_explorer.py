@@ -61,6 +61,7 @@ def _find_nearest_frontier(
     deltas = [VALID_DIRECTIONS[d] for d in order if d in VALID_DIRECTIONS]
     q: deque[tuple[int, int, int]] = deque([(start[0], start[1], 0)])
     seen = {start}
+    indoor = start[0] < 64 and start[1] < 64
     best_dist: int | None = None
     candidates: list[tuple[int, int, int]] = []
     while q:
@@ -75,6 +76,8 @@ def _find_nearest_frontier(
             candidates.append((cx, cy, dist))
         for dx, dy in deltas:
             nx, ny = cx + dx, cy + dy
+            if indoor and (nx < 0 or ny < 0):
+                continue
             if (nx, ny) in seen or (nx, ny) in blocked:
                 continue
             if abs(nx - start[0]) > max_radius or abs(ny - start[1]) > max_radius:
@@ -580,8 +583,10 @@ class FastExplorerWorker:
         until = self._banned_transition_until.get((from_map, to_map), 0)
         return turn < until
 
-    def _detect_map_cycle(self, map_id: int, turn: int) -> str | None:
-        """Ban a border/warp after bouncing A<->B repeatedly (e.g. Route 201 <-> Lake Verity)."""
+    def _detect_map_cycle(
+        self, map_id: int, turn: int, *, px: int = 0, py: int = 0, warps: list[dict[str, Any]] | None = None
+    ) -> str | None:
+        """Ban a border/warp after bouncing A<->B repeatedly (never ban the only exit of an indoor room)."""
         if self._map_history and self._map_history[-1] == map_id:
             return None
         self._map_history.append(map_id)
@@ -593,6 +598,13 @@ class FastExplorerWorker:
         back = sum(1 for t in transitions if t == (prev_map, map_id))
         forth = sum(1 for t in transitions if t == (map_id, prev_map))
         if back >= 3 and forth >= 2:
+            indoor_dead_end = (px < 64 and py < 64) and (not warps or len(warps) <= 1)
+            if indoor_dead_end:
+                # We are inside a dead-end room: ban re-entering this room from outside, NOT exiting it!
+                self._banned_transition_until[(prev_map, map_id)] = turn + 150
+                self._map_history.clear()
+                self._map_history.append(map_id)
+                return f"cycle_ban({prev_map}->{map_id})"
             # Stay on the map we just arrived in; forbid returning to prev_map for a while.
             self._banned_transition_until[(map_id, prev_map)] = turn + 150
             self._map_history.clear()
@@ -606,9 +618,10 @@ class FastExplorerWorker:
             self._last_warp_from_map = self._last_overworld_map_id
             self._last_warp_turn = turn
         self._last_overworld_map_id = map_id
-        cycle_note = self._detect_map_cycle(map_id, turn)
         px = int(state.overworld["x"])
         py = int(state.overworld["y"])
+        raw_warps = state.map_events.get("warps") or []
+        cycle_note = self._detect_map_cycle(map_id, turn, px=px, py=py, warps=raw_warps)
         # Outdoor maps share world coordinates: pool tiles across map ids (see MemoryStore docs).
         if hasattr(self.memory, "get_exploration_tiles"):
             visited, blocked = self.memory.get_exploration_tiles(map_id, px, py, swarm=False)
@@ -763,8 +776,8 @@ class FastExplorerWorker:
                         lims = self._oob_limits.setdefault(map_id, [])
                         if lim not in lims:
                             lims.append(lim)
-                if reason in ("target_out_of_map_range", "ui_changed:cutscene_or_locked", "no_path_found") or reason.startswith("cannot_move_in_state:"):
-                    self._avoid_nav_until[(map_id, target[0], target[1])] = turn + 25
+                if reason in ("target_out_of_map_range", "ui_changed:cutscene_or_locked", "no_path_found") or reason.startswith(("cannot_move_in_state:", "cannot_navigate_in_state:")):
+                    self._avoid_nav_until[(map_id, target[0], target[1])] = turn + 40
                 if reason != "no_path_found":
                     executed = True
 

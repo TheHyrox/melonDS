@@ -1579,14 +1579,23 @@ def run_single_turn(
                 )
                 if same_dir_blocked >= 2:
                     perp = ("Up", "Down") if req_dir in ("Left", "Right") else ("Right", "Left")
+                    opp = {"Right": "Left", "Left": "Right", "Up": "Down", "Down": "Up"}[req_dir]
+                    recent_blocked_dirs = {
+                        str((a.get("args") or {}).get("direction", "")).strip().capitalize()
+                        for a in memory.get_scratchpad().get("last_actions", [])[-6:]
+                        if a.get("action") == "explore_direction"
+                        and "blocked_all_sides" in str(a.get("outcome", ""))
+                    }
                     # Avoid picking a direction that just bounced across a map border in recent turns.
                     recent_map_dirs = {
                         str((a.get("args") or {}).get("direction", "")).strip().capitalize()
                         for a in memory.get_scratchpad().get("last_actions", [])[-6:]
                         if "map_changed:" in str(a.get("outcome", ""))
                     }
-                    choices = [d for d in perp if d not in recent_map_dirs] or list(perp)
-                    targs["direction"] = choices[(turn // 3) % len(choices)]
+                    choices = [d for d in (*perp, opp) if d not in recent_blocked_dirs and d not in recent_map_dirs]
+                    if not choices:
+                        choices = [d for d in (*perp, opp) if d not in recent_map_dirs] or [*perp, opp]
+                    targs["direction"] = choices[(turn // 2) % len(choices)]
 
             # Break out of hard-blocked pockets (blocked_all_sides / too_many_obstacles) in overworld.
             if (
@@ -1619,12 +1628,28 @@ def run_single_turn(
                                     pass
                     if rolled_back:
                         break
+                    # Try A* navigate_to an unvisited frontier tile before random explore_direction.
+                    frontier_escape = None
+                    try:
+                        from fast_explorer import _find_nearest_frontier
+                        cur_mid = int(state.overworld["map_id"])
+                        px_e, py_e = int(state.overworld["x"]), int(state.overworld["y"])
+                        if hasattr(memory, "get_exploration_tiles"):
+                            vis_e, blk_e = memory.get_exploration_tiles(cur_mid, px_e, py_e, swarm=False)
+                        else:
+                            vis_e, blk_e = memory.get_visited_tiles(cur_mid), memory.get_blocked_tiles(cur_mid)
+                        frontier_escape = _find_nearest_frontier((px_e, py_e), vis_e, blk_e, max_radius=24)
+                    except Exception:
+                        frontier_escape = None
                     last_act_name = recent_acts[-1].get("action") if recent_acts else None
-                    if last_act_name != "press_sequence":
+                    if frontier_escape is not None and last_act_name != "navigate_to":
+                        tname = "navigate_to"
+                        targs = {"x": frontier_escape[0], "y": frontier_escape[1], "max_steps": 16, "run": True}
+                    elif last_act_name != "press_sequence":
                         tname = "press_sequence"
                         targs = {"buttons": ["B", "B", "B"], "hold_frames": 4}
                     else:
-                        esc_dir = ("Right", "Up", "Left", "Down")[turn % 4]
+                        esc_dir = ("Left", "Up", "Right", "Down")[turn % 4]
                         tname = "explore_direction"
                         targs = {"direction": esc_dir, "max_steps": 16, "run": True}
 
