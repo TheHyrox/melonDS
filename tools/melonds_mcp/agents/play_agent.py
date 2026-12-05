@@ -440,15 +440,26 @@ def dispatch_agent_tool(
                 tx = int(mv.get("touch_x", tx))
                 ty = int(mv.get("touch_y", ty))
                 break
+        opp_before = (state.battle or {}).get("opponent") if state.battle else None
+        prev_opp_hp = int(opp_before["hp"]) if (opp_before and "hp" in opp_before) else None
         fight_xy = ((state.battle or {}).get("options") or {}).get("FIGHT") or {"x": 128, "y": 96}
         macros.press_sequence(["B", "B", "A", "A"], hold_frames=4, delay_frames=6)
-        macros._sleep_frames(12)
+        macros._sleep_frames(15)
         macros.tap_screen(int(fight_xy.get("x", 128)), int(fight_xy.get("y", 96)), hold_frames=6)
         macros._sleep_frames(28)
         macros.tap_screen(tx, ty, hold_frames=6)
-        macros._sleep_frames(15)
-        macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+        macros._sleep_frames(20)
+        macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=10)
+        # Wait for attack animation + HP drain / text boxes before returning so the teacher doesn't waste API calls.
         after = macros.ram.read_state()
+        for _ in range(4):
+            opp_after = (after.battle or {}).get("opponent") if after.battle else None
+            cur_opp_hp = int(opp_after["hp"]) if (opp_after and "hp" in opp_after) else None
+            if after.ui_state != "battle" or cur_opp_hp != prev_opp_hp or cur_opp_hp == 0:
+                break
+            macros._sleep_frames(35)
+            macros.press_sequence(["A"], hold_frames=4, delay_frames=8)
+            after = macros.ram.read_state()
         opp_after = (after.battle or {}).get("opponent") if after.battle else None
         return {
             "used_move_slot": slot,
