@@ -113,6 +113,11 @@ class ProgressWatchdog:
             + self._battle_damage_reward
             + self._battles_cleared * 20.0
         )
+        try:
+            from map_tiers import tier_bonus
+            score += tier_bonus(self.memory.get_visited_maps())
+        except Exception:
+            pass
 
         if getattr(state, "game_loaded", False):
             ov = state.overworld or {}

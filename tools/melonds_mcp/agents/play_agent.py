@@ -1177,6 +1177,26 @@ def run_single_turn(
                     tname = "press_sequence"
                     targs = {"buttons": ["B", "A", "A"], "hold_frames": 4}
 
+            # Escalate when A-only presses loop forever (Yes/No prompt, learn-move, nickname, etc.).
+            if tname == "press_sequence" and list(targs.get("buttons") or []) == ["A"]:
+                a_run = 0
+                for a in reversed(memory.get_scratchpad().get("last_actions", [])):
+                    if a.get("action") == "press_sequence" and '"pressed":["A"]' in str(a.get("outcome", "")):
+                        a_run += 1
+                    else:
+                        break
+                if a_run >= 8:
+                    phase = (a_run - 8) // 4 % 4
+                    targs = {
+                        "buttons": [
+                            ["B", "B"],
+                            ["Down", "A"],
+                            ["B", "A"],
+                            ["Up", "A"],
+                        ][phase],
+                        "hold_frames": 4,
+                    }
+
             # Break out of repeated explore_direction(..., blocked_all_sides) in the same direction.
             if (
                 tname == "explore_direction"

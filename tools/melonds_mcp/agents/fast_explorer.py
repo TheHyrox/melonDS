@@ -555,6 +555,10 @@ class FastExplorerWorker:
                 outcome = f"nav({target[0]},{target[1]})->{reason}"
                 if reason.startswith("map_changed:"):
                     self._record_border_transition(state, reason, (px, py), target)
+                    # Don't aim at this border region again soon (prevents A<->B ping-pong).
+                    for dx in range(-2, 3):
+                        for dy in range(-2, 3):
+                            self._avoid_nav_until[(map_id, target[0] + dx, target[1] + dy)] = turn + 400
                 if reason in ("target_out_of_map_range", "ui_changed:cutscene_or_locked", "no_path_found") or reason.startswith("cannot_move_in_state:"):
                     self._avoid_nav_until[(map_id, target[0], target[1])] = turn + 25
                 if reason != "no_path_found":
