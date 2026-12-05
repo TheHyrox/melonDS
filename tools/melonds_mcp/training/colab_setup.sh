@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
+apt_retry() {
+  local i
+  for i in $(seq 1 30); do
+    if sudo apt-get -o DPkg::Lock::Timeout=120 "$@"; then return 0; fi
+    echo "[colab_setup] apt busy, retry $i..."; sleep 10
+  done
+  return 1
+}
 
 # Google Colab setup helper for headless melonDS + Ollama.
 # Usage: bash tools/melonds_mcp/training/colab_setup.sh [DRIVE_BIN_DIR]
@@ -17,8 +25,8 @@ if [[ -n "${DRIVE_BIN_DIR}" && -f "${DRIVE_BIN_DIR}/melonDS" ]]; then
   chmod +x "${MELONDS_BIN}"
   if ldd "${MELONDS_BIN}" 2>/dev/null | grep -q "not found"; then
     echo "[colab_setup] Installing runtime shared libraries for cached melonDS..."
-    sudo apt-get update -qq
-    sudo apt-get install -y -qq \
+    apt_retry update -qq || true
+    apt_retry install -y -qq \
       libqt6widgets6 libqt6multimedia6 libqt6openglwidgets6 libqt6network6 \
       libsdl2-2.0-0 libarchive13 libzstd1 libfaad2 libenet7
   fi
@@ -29,13 +37,13 @@ if [[ ! -x "${MELONDS_BIN}" ]]; then
   git -C "${REPO_ROOT}" submodule update --init --recursive
 
   echo "[colab_setup] Installing Linux build dependencies for headless melonDS..."
-  sudo apt-get update -qq
+  apt_retry update -qq || true
   if apt-cache show qt6-svg-dev >/dev/null 2>&1; then
     QT_PKGS=(qt6-base-dev qt6-base-private-dev qt6-multimedia-dev qt6-svg-dev)
   else
     QT_PKGS=(qtbase6-dev qtbase6-private-dev qtmultimedia6-dev libqt6svg6-dev)
   fi
-  sudo apt-get install -y -qq \
+  apt_retry install -y -qq \
     cmake extra-cmake-modules ninja-build pkg-config git \
     "${QT_PKGS[@]}" \
     libcurl4-gnutls-dev libpcap0.8-dev libfaad-dev \
@@ -56,8 +64,8 @@ fi
 
 if ! command -v zstd >/dev/null 2>&1; then
   echo "[colab_setup] Installing zstd for Ollama extraction..."
-  sudo apt-get update -qq
-  sudo apt-get install -y -qq zstd
+  apt_retry update -qq || true
+  apt_retry install -y -qq zstd
 fi
 
 if ! command -v ollama >/dev/null 2>&1; then
