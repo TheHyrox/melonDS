@@ -114,6 +114,7 @@ class FastExplorerWorker:
         self._npc_no_progress_count: dict[tuple[int, int], int] = {}
         self._prev_stable_map_id: int | None = None
         self._last_overworld_map_id: int | None = None
+        self._oob_limits: dict[int, list[tuple[str, int, int]]] = {}
         self._last_warp_from_map: int | None = None
         self._last_warp_turn: int = -1000
         self._locked_turns: int = 0
@@ -532,6 +533,12 @@ class FastExplorerWorker:
                     del self._avoid_nav_until[(amid, ax, ay)]
                 elif amid == map_id:
                     avoid_warps.add((ax, ay))
+            for axis, sign, val in self._oob_limits.get(map_id, []):
+                for ax_ in range(px - 40, px + 41):
+                    for ay_ in range(py - 40, py + 41):
+                        c = ax_ if axis == "x" else ay_
+                        if (c - val) * sign >= 0:
+                            avoid_warps.add((ax_, ay_))
             swarm_visited = (
                 self.memory.get_swarm_visited_tiles(map_id)
                 if hasattr(self.memory, "get_swarm_visited_tiles")
@@ -555,10 +562,16 @@ class FastExplorerWorker:
                 outcome = f"nav({target[0]},{target[1]})->{reason}"
                 if reason.startswith("map_changed:"):
                     self._record_border_transition(state, reason, (px, py), target)
-                    # Don't aim at this border region again soon (prevents A<->B ping-pong).
-                    for dx in range(-2, 3):
-                        for dy in range(-2, 3):
-                            self._avoid_nav_until[(map_id, target[0] + dx, target[1] + dy)] = turn + 400
+                    # Map ids split the world by region: anything beyond this crossing belongs to another map.
+                    dx, dy = target[0] - px, target[1] - py
+                    if dx or dy:
+                        if abs(dx) >= abs(dy):
+                            lim = ("x", 1 if dx > 0 else -1, target[0])
+                        else:
+                            lim = ("y", 1 if dy > 0 else -1, target[1])
+                        lims = self._oob_limits.setdefault(map_id, [])
+                        if lim not in lims:
+                            lims.append(lim)
                 if reason in ("target_out_of_map_range", "ui_changed:cutscene_or_locked", "no_path_found") or reason.startswith("cannot_move_in_state:"):
                     self._avoid_nav_until[(map_id, target[0], target[1])] = turn + 25
                 if reason != "no_path_found":

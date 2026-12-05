@@ -1237,7 +1237,7 @@ def run_single_turn(
                 )
                 if hard_block_hits >= 2:
                     rolled_back = False
-                    if watchdog.same_pos_streak >= 10:
+                    if watchdog.same_pos_streak >= (6 if hard_block_hits >= 4 else 10):
                         sdir = getattr(watchdog, "savestate_dir", None)
                         if sdir and Path(sdir).is_dir():
                             rings = sorted(Path(sdir).glob("ring_*.ml1"), key=lambda p: p.stat().st_mtime, reverse=True)
