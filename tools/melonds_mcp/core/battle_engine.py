@@ -11,6 +11,33 @@ from __future__ import annotations
 from typing import Any
 
 
+_HEAL_ITEMS: dict[str, int] = {
+    "full restore": 9999,
+    "max potion": 9999,
+    "hyper potion": 200,
+    "super potion": 50,
+    "soda pop": 60,
+    "lemonade": 80,
+    "moomoo milk": 100,
+    "fresh water": 50,
+    "potion": 20,
+    "berry juice": 20,
+    "oran berry": 10,
+    "sitrus berry": 30,
+}
+
+_SLEEP_MOVES = frozenset({"sleep powder", "spore", "hypnosis", "yawn", "lovely kiss", "sing", "grasswhistle", "dark void"})
+_PARA_MOVES = frozenset({"thunder wave", "glare", "stun spore"})
+_SETUP_MOVES = frozenset({"swords dance", "nasty plot", "calm mind", "dragon dance", "bulk up", "tail glow", "agility", "rock polish"})
+_RECOVERY_MOVES = frozenset({"roost", "recover", "softboiled", "synthesis", "moonlight", "morning sun", "milk drink", "slack off"})
+_HAZARD_MOVES = frozenset({"stealth rock", "spikes", "toxic spikes"})
+
+
+def _stage_mult(stage: int) -> float:
+    s = max(-6, min(6, int(stage)))
+    return (2.0 + s) / 2.0 if s >= 0 else 2.0 / (2.0 - s)
+
+
 class BattleAnalyzer:
     """Tactical Gen 4/5 battle damage and switch evaluator."""
 
@@ -32,16 +59,21 @@ class BattleAnalyzer:
     def _resolve_stat(self, mon: dict[str, Any], stat_key: str) -> int:
         stats = mon.get("stats") or {}
         if stat_key in stats and int(stats[stat_key]) > 0:
-            return int(stats[stat_key])
-        level = max(1, int(mon.get("level", 5)))
-        base = 50
-        if self.library is not None:
-            sp_id = mon.get("species_id") or mon.get("species")
-            if sp_id is not None:
-                info = self.library.get_pokemon(sp_id)
-                if info and isinstance(info.get("base_stats"), dict):
-                    base = int(info["base_stats"].get(stat_key, 50))
-        return max(1, ((2 * base * level) // 100) + 5)
+            val = int(stats[stat_key])
+        else:
+            level = max(1, int(mon.get("level", 5)))
+            base = 50
+            if self.library is not None:
+                sp_id = mon.get("species_id") or mon.get("species")
+                if sp_id is not None:
+                    info = self.library.get_pokemon(sp_id)
+                    if info and isinstance(info.get("base_stats"), dict):
+                        base = int(info["base_stats"].get(stat_key, 50))
+            val = max(1, ((2 * base * level) // 100) + 5)
+        stages = mon.get("stages") or {}
+        if stat_key in stages:
+            val = max(1, int(val * _stage_mult(int(stages[stat_key]))))
+        return val
 
     def _resolve_move_meta(self, move: dict[str, Any]) -> tuple[str, str, int]:
         mtype = str(move.get("type", "Normal"))
@@ -80,6 +112,19 @@ class BattleAnalyzer:
         def_types = self._resolve_types(defender)
         atk_types = self._resolve_types(attacker)
         mult = self._type_multiplier(mtype, def_types)
+        def_ability = str(defender.get("ability") or "").strip().lower()
+        if def_ability == "levitate" and mtype == "Ground":
+            mult = 0.0
+        elif def_ability == "flash fire" and mtype == "Fire":
+            mult = 0.0
+        elif def_ability == "water absorb" and mtype == "Water":
+            mult = 0.0
+        elif def_ability == "volt absorb" and mtype == "Electric":
+            mult = 0.0
+        elif def_ability == "wonder guard" and mult < 2.0:
+            mult = 0.0
+        elif def_ability == "thick fat" and mtype in ("Fire", "Ice"):
+            mult *= 0.5
         stab = mtype in atk_types if (mtype and atk_types) else False
 
         def_hp = max(1, int(defender.get("hp", 0) or defender.get("max_hp", 1) or 1))
@@ -140,6 +185,70 @@ class BattleAnalyzer:
             "possible_ohko": max_dmg >= def_hp,
             "guaranteed_2hko": (min_dmg * 2) >= def_hp,
         }
+
+    def estimate_opponent_threat(self, lead: dict[str, Any], opponent: dict[str, Any]) -> float:
+        """Estimate opponent's worst-case STAB move % damage against our active lead."""
+        opp_types = self._resolve_types(opponent) or ["Normal"]
+        lead_max_hp = max(1, int(lead.get("max_hp", 1) or 1))
+        opp_moves = opponent.get("moves") or []
+        worst_pct = 0.0
+        if opp_moves:
+            for mv in opp_moves:
+                est = self.estimate_damage(opponent, lead, mv)
+                pct = (est["max_dmg"] * 100.0) / lead_max_hp
+                worst_pct = max(worst_pct, pct)
+            return round(min(100.0, worst_pct), 1)
+        # Fallback: assume STAB base-65 Physical & Special moves when opponent moves aren't known
+        for otype in opp_types:
+            for cat in ("Physical", "Special"):
+                est = self.estimate_damage(opponent, lead, {"name": f"{otype}STAB", "type": otype, "category": cat, "power": 65})
+                pct = (est["max_dmg"] * 100.0) / lead_max_hp
+                worst_pct = max(worst_pct, pct)
+        return round(min(100.0, worst_pct), 1)
+
+    def evaluate_status_move(
+        self,
+        move: dict[str, Any],
+        lead: dict[str, Any],
+        opp: dict[str, Any],
+        lead_hp_pct: float,
+        opp_threat_pct: float,
+    ) -> float:
+        """Score a non-damaging move (0..100) based on tactical battle context."""
+        name = str(move.get("name") or "").strip().lower()
+        opp_status = str(opp.get("status") or "OK").upper()
+        opp_hp_pct = (int(opp.get("hp", 0)) * 100.0) / max(1, int(opp.get("max_hp", 1)))
+        if name in _RECOVERY_MOVES:
+            return 85.0 if (lead_hp_pct < 45.0 and opp_threat_pct < 60.0) else 5.0
+        if name in _SLEEP_MOVES and opp_status == "OK" and opp_hp_pct > 25.0:
+            return 78.0
+        if name in _PARA_MOVES and opp_status == "OK" and opp_hp_pct > 30.0:
+            return 65.0
+        if name in _SETUP_MOVES and lead_hp_pct >= 65.0 and opp_threat_pct <= 35.0:
+            return 70.0
+        if name in _HAZARD_MOVES and opp_hp_pct >= 80.0:
+            return 45.0
+        return 0.0
+
+    def _best_healing_item(self, state: Any, missing_hp: int) -> dict[str, Any] | None:
+        bag = getattr(state, "bag", None) or {}
+        meds = bag.get("medicine") or []
+        candidates: list[tuple[int, int, str]] = []
+        for entry in meds:
+            qty = int(entry.get("qty", 0))
+            if qty <= 0:
+                continue
+            name = str(entry.get("name") or "")
+            heal_amt = _HEAL_ITEMS.get(name.lower())
+            if heal_amt is not None:
+                # Prefer smallest potion that covers missing_hp, or largest available if none does
+                waste = heal_amt - missing_hp if heal_amt >= missing_hp else 10000 - heal_amt
+                candidates.append((waste, qty, name))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda c: c[0])
+        _, qty, name = candidates[0]
+        return {"name": name, "qty": qty, "heal_amount": _HEAL_ITEMS[name.lower()]}
 
     def evaluate_switches(
         self,
@@ -223,7 +332,13 @@ class BattleAnalyzer:
                 },
             }
 
-        lead = party[0]
+        active_slot = battle.get("active_party_slot")
+        lead = None
+        if active_slot is not None:
+            lead = next((m for m in party if int(m.get("slot", 0)) == int(active_slot)), None)
+        if lead is None:
+            lead = next((m for m in party if int(m.get("hp", 0)) > 0), party[0])
+        lead_slot = int(lead.get("slot", 1))
         lead_hp = int(lead.get("hp", 0))
         lead_max_hp = max(1, int(lead.get("max_hp", 1)))
         lead_hp_pct = round((lead_hp * 100.0) / lead_max_hp, 1)
@@ -237,6 +352,8 @@ class BattleAnalyzer:
         else:
             speed_order = "tie"
 
+        opp_threat_pct = self.estimate_opponent_threat(lead, opp)
+
         raw_moves = battle.get("moves") or lead.get("moves") or []
         evaluated_moves: list[dict[str, Any]] = []
         for idx, mv in enumerate(raw_moves[:4]):
@@ -245,31 +362,53 @@ class BattleAnalyzer:
             est["pp"] = int(mv.get("pp", 0))
             est["touch_x"] = mv.get("touch_x")
             est["touch_y"] = mv.get("touch_y")
+            est["tactical_score"] = (
+                self.evaluate_status_move(mv, lead, opp, lead_hp_pct, opp_threat_pct)
+                if est["category"] == "Status" and est["pp"] > 0
+                else 0.0
+            )
             evaluated_moves.append(est)
 
         usable_moves = [m for m in evaluated_moves if m["pp"] > 0]
         usable_damaging = [m for m in usable_moves if m["max_dmg"] > 0]
-        evaluated_moves.sort(key=lambda m: (m["pp"] > 0, m["max_pct"], m["power"]), reverse=True)
+        evaluated_moves.sort(key=lambda m: (m["pp"] > 0, m["max_pct"], m["tactical_score"], m["power"]), reverse=True)
 
-        switch_candidates = self.evaluate_switches(party, opp)
+        switch_candidates = [
+            c for c in self.evaluate_switches(party, opp) if int(c["slot"]) != lead_slot
+        ]
         best_move = usable_damaging[0] if usable_damaging else (usable_moves[0] if usable_moves else None)
         if usable_damaging:
             best_move = max(usable_damaging, key=lambda m: (m["guaranteed_ohko"], m["max_pct"], m["min_pct"]))
+        best_status = max(
+            (m for m in usable_moves if m.get("tactical_score", 0.0) > 0.0),
+            key=lambda m: m["tactical_score"],
+            default=None,
+        )
 
         best_switch = switch_candidates[0] if switch_candidates else None
         lead_best_pct = best_move["max_pct"] if best_move else 0.0
+        best_heal = self._best_healing_item(state, max(1, lead_max_hp - lead_hp))
 
         action = "attack"
         reason = "Use highest expected damage move."
         best_move_slot = best_move["slot"] if best_move else None
         best_switch_slot = best_switch["slot"] if best_switch else None
+        best_item_name = best_heal["name"] if best_heal else None
+
+        faster_ohko = bool(best_move and best_move["guaranteed_ohko"] and speed_order == "faster")
 
         if int(opp.get("hp", 0)) <= 0:
             action = "advance_text"
             reason = "Opponent has 0 HP; advance victory/EXP dialogue."
+        elif lead_hp <= 0 and best_switch is not None:
+            action = "switch"
+            reason = f"Lead fainted; switch to slot {best_switch['slot']} ({best_switch['species']})."
         elif not usable_moves:
             action = "struggle"
             reason = "No moves with PP remaining."
+        elif best_heal is not None and not faster_ohko and (lead_hp_pct < 35.0 or (opp_threat_pct >= lead_hp_pct and lead_hp_pct < 65.0)):
+            action = "use_item"
+            reason = f"Use {best_heal['name']} on slot {lead_slot} ({lead_hp_pct}% HP vs ~{opp_threat_pct}% opp threat)."
         elif best_switch is not None and best_switch["hp_pct"] > 50.0:
             no_effective_moves = (not usable_damaging) or lead_best_pct < 10.0
             low_hp_slower = lead_hp_pct < 30.0 and speed_order == "slower" and not (best_move and best_move["guaranteed_ohko"])
@@ -280,8 +419,12 @@ class BattleAnalyzer:
                     f"Switch to slot {best_switch['slot']} ({best_switch['species']}, "
                     f"{best_switch['best_move']} ~{best_switch['best_max_pct']}% dmg, {best_switch['hp_pct']}% HP)"
                 )
+        if action == "attack" and best_status is not None and not faster_ohko and best_status["tactical_score"] >= 75.0 and lead_best_pct < 65.0:
+            best_move = best_status
+            best_move_slot = best_status["slot"]
+            reason = f"Use [{best_status['slot']}] {best_status['name']} (tactical status/recovery score {best_status['tactical_score']:.0f})"
 
-        if action == "attack" and best_move is not None:
+        if action == "attack" and best_move is not None and best_move.get("max_dmg", 0) > 0:
             ohko_tag = " [GUARANTEED OHKO]" if best_move["guaranteed_ohko"] else (" [POSSIBLE OHKO]" if best_move["possible_ohko"] else "")
             reason = (
                 f"Use [{best_move['slot']}] {best_move['name']} "
@@ -291,6 +434,7 @@ class BattleAnalyzer:
         return {
             "active": True,
             "lead": {
+                "slot": lead_slot,
                 "species": lead.get("species"),
                 "level": lead.get("level"),
                 "hp": lead_hp,
@@ -306,15 +450,19 @@ class BattleAnalyzer:
                 "max_hp": opp.get("max_hp"),
                 "types": self._resolve_types(opp),
                 "spe": opp_spe,
+                "threat_pct": opp_threat_pct,
             },
             "speed_order": speed_order,
+            "opp_threat_pct": opp_threat_pct,
             "moves": evaluated_moves,
             "switch_candidates": switch_candidates,
+            "best_heal_item": best_heal,
             "recommendation": {
                 "action": action,
                 "reason": reason,
                 "best_move_slot": best_move_slot,
                 "best_switch_slot": best_switch_slot,
+                "best_item_name": best_item_name,
             },
         }
 
@@ -333,7 +481,7 @@ class BattleAnalyzer:
             f"- Matchup: {lead.get('species', '?')} ({'/'.join(lead.get('types', [])) or '?'}) "
             f"{lead.get('hp', '?')}/{lead.get('max_hp', '?')}HP ({lead.get('hp_pct', '?')}%) "
             f"vs {opp.get('species', '?')} ({'/'.join(opp.get('types', [])) or '?'}) "
-            f"{opp.get('hp', '?')}/{opp.get('max_hp', '?')}HP | Speed: {analysis.get('speed_order', 'unknown')}",
+            f"{opp.get('hp', '?')}/{opp.get('max_hp', '?')}HP | Speed: {analysis.get('speed_order', 'unknown')} | Opp Threat: ~{analysis.get('opp_threat_pct', 0)}%",
         ]
         moves = analysis.get("moves") or []
         if moves:

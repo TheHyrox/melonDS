@@ -1994,6 +1994,167 @@ def test_phase1_overworld_and_determinism_fixes() -> None:
     print("[PASS] Phase 1 overworld, determinism, watchdog & exporter regression tests")
 
 
+def test_phase2_battle_catching_town_and_intro() -> None:
+    import play_agent
+    from action_macros import ActionMacros
+    from battle_controller import battle_switch, battle_use_item, decide_move_learn, throw_pokeball
+    from battle_engine import BattleAnalyzer
+    from intro_controller import choose_starter, tap_rowan_pokeball, type_name
+    from library import GameLibrary
+    from memory_store import MemoryStore
+    from pokemon_pearl_ram import PearlGameState, PokemonPearlRAMReader
+    from team_architect import TeamArchitect, calculate_catch_probability, recommend_pokeball
+    from town_macros import buy_items_at_mart, heal_at_pokemon_center, use_field_hm
+    from watchdog import WatchdogTick
+
+    lib = GameLibrary()
+    analyzer = BattleAnalyzer(lib)
+
+    # 1. Stage multipliers, Levitate immunity, and Bag healing recommendation
+    gible = {
+        "slot": 1, "species_id": 443, "species": "Gible", "level": 18,
+        "hp": 10, "max_hp": 50, "status": "OK", "types": ["Dragon", "Ground"],
+        "stats": {"atk": 35, "def": 25, "spe": 25, "spa": 20, "spd": 25},
+        "stages": {"atk": 2},
+        "moves": [
+            {"slot": 1, "id": 89, "name": "Earthquake", "type": "Ground", "category": "Physical", "power": 100, "pp": 10},
+            {"slot": 2, "id": 33, "name": "Tackle", "type": "Normal", "category": "Physical", "power": 35, "pp": 35},
+        ],
+    }
+    bronzong_lev = {
+        "species_id": 437, "species": "Bronzong", "level": 20,
+        "hp": 60, "max_hp": 60, "status": "OK", "types": ["Steel", "Psychic"],
+        "ability": "Levitate",
+        "stats": {"atk": 45, "def": 60, "spe": 20, "spa": 45, "spd": 60},
+    }
+    eq_est = analyzer.estimate_damage(gible, bronzong_lev, gible["moves"][0])
+    assert eq_est["multiplier"] == 0.0 and eq_est["max_dmg"] == 0, f"Expected Levitate 0x Ground, got {eq_est}"
+
+    st_heal = PearlGameState(
+        game_loaded=True,
+        ui_state="battle",
+        party=[gible],
+        bag={"medicine": [{"id": 26, "name": "Super Potion", "qty": 2}]},
+        battle={"active": True, "is_wild": False, "active_party_slot": 1, "opponent": bronzong_lev, "moves": gible["moves"]},
+    )
+    an_heal = analyzer.analyze_battle(st_heal)
+    assert an_heal["recommendation"]["action"] == "use_item", f"Expected use_item at 20% HP, got {an_heal['recommendation']}"
+    assert an_heal["recommendation"]["best_item_name"] == "Super Potion"
+
+    # 2. Catch probability & TeamArchitect Pillar vs Skip evaluation
+    prob_full = calculate_catch_probability(hp=20, max_hp=20, catch_rate=255, ball_mult=1.0, status="OK")
+    prob_weak_sleep = calculate_catch_probability(hp=1, max_hp=20, catch_rate=255, ball_mult=2.0, status="SLP(2)")
+    assert 0.25 < prob_full < 0.55 and prob_weak_sleep == 1.0, f"Unexpected catch probs: {prob_full}, {prob_weak_sleep}"
+
+    bag_balls = {
+        "pokeballs": [
+            {"id": 4, "name": "Poké Ball", "qty": 5},
+            {"id": 15, "name": "Quick Ball", "qty": 2},
+            {"id": 1, "name": "Master Ball", "qty": 1},
+        ]
+    }
+    starly_opp = {"species_id": 396, "species": "Starly", "level": 3, "hp": 14, "max_hp": 14, "status": "OK", "types": ["Normal", "Flying"]}
+    ball_rec = recommend_pokeball(starly_opp, bag_balls, turn_num=1)
+    assert ball_rec["best_ball"] == "Quick Ball", f"Expected Quick Ball on Turn 1, got {ball_rec}"
+
+    architect = TeamArchitect(lib)
+    st_wild_starly = PearlGameState(
+        game_loaded=True,
+        ui_state="battle",
+        overworld={"map_id": 342, "map_name": "Route 201", "badges": []},
+        party=[{"slot": 1, "species_id": 390, "species": "Chimchar", "level": 6, "hp": 22, "max_hp": 22, "status": "OK", "types": ["Fire"]}],
+        bag=bag_balls,
+        pokedex={"caught_count": 1, "caught_species": ["Chimchar"]},
+        battle={"active": True, "is_wild": True, "opponent": starly_opp, "moves": []},
+    )
+    ev_starly = architect.evaluate_wild_catch_value(st_wild_starly, turn_num=1)
+    assert ev_starly["verdict"] == "PILLAR" and ev_starly["final_evolution"] == "Staraptor", f"Expected Starly=PILLAR, got {ev_starly}"
+
+    tick = WatchdogTick(progress_score=100.0, score_delta=0.0, turns_since_progress=0)
+    with tempfile.TemporaryDirectory() as td:
+        mem = MemoryStore(Path(td) / "mem.sqlite")
+        try:
+            prompt_wild = play_agent.build_turn_prompt(turn=1, state=st_wild_starly, tick=tick, memory=mem, library=lib)
+            assert "## Wild Catch & Team Value" in prompt_wild and "Staraptor" in prompt_wild
+
+            # 3. Deterministic battle_controller, town_macros, and intro_controller
+            mock = FakeMCPClient()
+            ram = PokemonPearlRAMReader(mock, library=lib)
+            macros = ActionMacros(mock, ram, mem, frame_sleep=0.0)
+
+            class _BattleStubRam:
+                profile = ram.profile
+                def __init__(self, st_obj: PearlGameState) -> None:
+                    self._st = st_obj
+                def read_state(self) -> PearlGameState:
+                    return self._st
+
+            stub_ram = _BattleStubRam(st_heal)
+            use_res = battle_use_item(macros, stub_ram, "Super Potion", target_slot=1)
+            assert use_res["used"] is True and use_res["pocket"] == "medicine"
+
+            # Refuses throwing Poké Ball in trainer battle
+            trainer_throw = throw_pokeball(macros, stub_ram, library=lib)
+            assert trainer_throw["threw"] is False and trainer_throw["reason"] == "cannot_catch_trainer_pokemon"
+
+            # Allows throwing Poké Ball in wild battle
+            wild_ram = _BattleStubRam(st_wild_starly)
+            wild_throw = throw_pokeball(macros, wild_ram, library=lib, turn_num=1)
+            assert wild_throw["threw"] is True and wild_throw["ball_name"] == "Quick Ball"
+
+            # Forced-faint switch skips POKEMON button and taps party slot directly
+            fainted_st = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                party=[
+                    {"slot": 1, "species_id": 390, "species": "Chimchar", "hp": 0, "max_hp": 22},
+                    {"slot": 2, "species_id": 396, "species": "Starly", "hp": 16, "max_hp": 16},
+                ],
+                battle={"active": True, "active_party_slot": 1},
+            )
+            sw_forced = battle_switch(macros, _BattleStubRam(fainted_st), slot=2)
+            assert sw_forced["switched"] is True and sw_forced["forced_faint"] is True
+
+            ml_res = decide_move_learn(macros, stub_ram, replace_slot=2)
+            assert ml_res["learned"] is True and ml_res["replaced_slot"] == 2
+
+            # Town macros & Intro controllers
+            center_st = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 338, "map_name": "Sandgem Town Pokémon Center 1F", "x": 7, "y": 5, "money": 3000},
+                party=[{"slot": 1, "species_id": 390, "hp": 22, "max_hp": 22}],
+                map_events={"warps": [], "npcs": [{"id": 1, "x": 7, "y": 4}], "interactables": []},
+                can_move=True,
+            )
+            heal_res = heal_at_pokemon_center(macros, _BattleStubRam(center_st), mem)
+            assert heal_res["healed"] is True
+
+            mart_res = buy_items_at_mart(macros, _BattleStubRam(center_st), item_index=0, quantity=3)
+            assert mart_res["quantity"] == 3
+
+            hm_res = use_field_hm(macros, _BattleStubRam(center_st), "Up")
+            assert hm_res["activated"] is True
+
+            name_res = type_name(macros, "Dawn")
+            assert name_res["typed_name"] == "DAWN"
+
+            starter_res = choose_starter(macros, "Chimchar")
+            assert starter_res["chosen"] is True and starter_res["starter"] == "Chimchar"
+
+            pb_res = tap_rowan_pokeball(macros)
+            assert pb_res["tapped_pokeball"] is True
+
+            # Verify play_agent dispatch for new tools
+            disp_name = play_agent.dispatch_agent_tool(
+                "type_name", {"name": "Lucas"}, macros=macros, library=lib, memory=mem, state=center_st, turn_num=1
+            )
+            assert disp_name["typed_name"] == "LUCAS"
+        finally:
+            mem.close()
+    print("[PASS] Phase 2 battle, catching, town logistics & intro controller tests")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -2016,6 +2177,7 @@ def main() -> int:
     test_play_agent_battle_macros()
     test_swarm_teacher_and_exporter_improvements()
     test_phase1_overworld_and_determinism_fixes()
+    test_phase2_battle_catching_town_and_intro()
     return 0
 
 

@@ -1008,13 +1008,25 @@ class PokemonPearlRAMReader:
             battle_info: dict[str, Any] = {"active": in_battle}
             if in_battle:
                 battle_info["options"] = p.battle_menu_coords
+                if in_battle_raw == 1:
+                    battle_info["is_wild"] = True
+                    battle_info["battle_type"] = "wild"
+                elif in_battle_raw == 2:
+                    battle_info["is_wild"] = False
+                    battle_info["battle_type"] = "trainer"
+                else:
+                    battle_info["is_wild"] = None
+                    battle_info["battle_type"] = "unknown"
                 if opp is not None:
                     battle_info["opponent"] = opp
 
                 if party:
+                    active_idx = next((i for i, mon in enumerate(party) if int(mon.get("hp", 0)) > 0), 0)
+                    active_mon = party[active_idx]
+                    battle_info["active_party_slot"] = int(active_mon.get("slot", active_idx + 1))
                     lead_moves: list[dict[str, Any]] = []
                     opp_mon = self.library.get_pokemon(opp["species_id"]) if (opp and self.library) else None
-                    for idx, mv in enumerate(party[0].get("moves", [])[:4]):
+                    for idx, mv in enumerate(active_mon.get("moves", [])[:4]):
                         tx, ty = p.move_slot_coords[idx]
                         eff_label = "1x"
                         mult = 1.0

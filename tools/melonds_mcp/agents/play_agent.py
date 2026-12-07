@@ -27,8 +27,10 @@ for _p in (_MCP_ROOT, _MCP_ROOT / "core", _MCP_ROOT / "ui", Path(__file__).resol
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 from action_macros import ActionMacros
+from battle_controller import battle_switch, battle_use_item, decide_move_learn, throw_pokeball
 from battle_engine import BattleAnalyzer
 from game_profiles import detect_profile_from_ram, get_profile
+from intro_controller import choose_starter, type_name
 from library import GameLibrary
 from llm_client import GeminiClient, create_llm_client
 from memory_store import MemoryStore
@@ -47,6 +49,8 @@ from pokemon_pearl_ram import (
     log_dialogue_if_present,
     render_local_ascii_map,
 )
+from team_architect import TeamArchitect
+from town_macros import buy_items_at_mart, heal_at_pokemon_center, use_field_hm
 from watchdog import ProgressWatchdog, WatchdogTick
 
 DEFAULT_STATE_DIR = Path(__file__).resolve().parents[3] / "reports" / "pearl_agent"
@@ -245,6 +249,91 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "properties": {},
         },
     },
+    {
+        "name": "battle_use_item",
+        "description": "Use a medicine or battle item from the Battle Bag (e.g. 'Potion', 'Super Potion', 'Antidote') on a party slot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "item_name": {"type": "string", "description": "Name of the item in Bag (e.g. 'Potion', 'Full Restore')."},
+                "target_slot": {"type": "integer", "description": "Optional party slot (1..6) to heal (defaults to active Pokémon)."},
+            },
+            "required": ["item_name"],
+        },
+    },
+    {
+        "name": "throw_pokeball",
+        "description": "Throw a Poké Ball in a wild battle (automatically chooses the optimal ball from Bag if ball_name is omitted).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ball_name": {"type": "string", "description": "Optional Poké Ball name (e.g. 'Quick Ball', 'Great Ball', 'Poké Ball')."},
+            },
+        },
+    },
+    {
+        "name": "decide_move_learn",
+        "description": "During a move-learn prompt, pass replace_slot (1..4) to overwrite that move, or omit/null to decline learning.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "replace_slot": {"type": "integer", "description": "Move slot (1..4) to forget, or omit to skip learning."},
+            },
+        },
+    },
+    {
+        "name": "heal_at_pokemon_center",
+        "description": "Enter the Pokémon Center (if outside) and talk to Nurse Joy to restore party HP/PP to full.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "buy_items_at_mart",
+        "description": "Buy `quantity` of an item at `item_index` (0-indexed) from the Poké Mart clerk.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "item_index": {"type": "integer", "description": "0-based menu index of the item to buy."},
+                "quantity": {"type": "integer", "description": "Number of items to purchase (1..99)."},
+            },
+            "required": ["item_index"],
+        },
+    },
+    {
+        "name": "use_field_hm",
+        "description": "Face an overworld HM obstacle (Cut tree, Rock Smash rock, Surf water, Strength boulder) and trigger it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "direction": {"type": "string", "enum": ["Up", "Down", "Left", "Right"], "description": "Direction of the HM obstacle."},
+            },
+            "required": ["direction"],
+        },
+    },
+    {
+        "name": "type_name",
+        "description": "Type a 1..7 character player/rival name on the DS touchscreen naming keyboard and confirm.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Name to type (e.g. 'DAWN', 'LUCAS')."},
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "choose_starter",
+        "description": "Select your starter Pokémon ('Turtwig', 'Chimchar', or 'Piplup') from Prof. Rowan's briefcase.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "starter": {"type": "string", "enum": ["Turtwig", "Chimchar", "Piplup"], "description": "Starter Pokémon to pick."},
+            },
+            "required": ["starter"],
+        },
+    },
 ]
 
 BASE_SYSTEM_PROMPT = """You are an autonomous AI playing "Pokémon Pearl Version (USA)" on Nintendo DS via melonDS.
@@ -268,7 +357,8 @@ Before every turn, you receive:
 - **DO NOT** call `wait_seconds` in the overworld; only use it during black-screen fades/cutscenes.
 - Use `explore_direction(direction, max_steps=16)` to push across routes (e.g. East on Route 201 toward Sandgem Town, or North on Route 202 toward Jubilife City) — it automatically sidesteps trees/obstacles. Use `move_steps` or `navigate_to(x, y)` for short/exact moves.
 - Use `press_sequence` to advance dialogue (`["A"]` or `["A", "A"]`) or navigate menus.
-- In battles (`UI: battle`), prefer `battle_move(slot)` (1..4) for attacking or `battle_run()` to flee wild battles in a single turn; use `switch_pokemon(slot)` to switch, or `press_sequence(["A"])` when opponent HP is 0.
+- In battles (`UI: battle`), prefer `battle_move(slot)` (1..4), `battle_use_item(item_name)`, `throw_pokeball()` for valuable wild Pokémon (check Wild Catch & Team Value), `switch_pokemon(slot)`, or `battle_run()` to flee. Use `decide_move_learn(replace_slot)` for move-learn prompts.
+- In towns, use `heal_at_pokemon_center()` when low on HP/PP, `buy_items_at_mart(item_index, quantity)` for supplies, `use_field_hm(direction)` for HM obstacles, and `type_name(name)` / `choose_starter(starter)` during New Game setup.
 - Save important story/map discoveries with `save_knowledge` and keep your goal current with `update_goal`.
 - Keep your internal reasoning brief (1–3 short sentences) and ALWAYS call a tool immediately."""
 
@@ -291,7 +381,8 @@ Before every turn, you receive:
 - **DO NOT** use `tap_screen` or `wait_seconds` in the overworld unless fading/locked.
 - Use `explore_direction(direction, max_steps=16)` to push across routes, or `navigate_to(x, y)` / `move_steps` for exact movement.
 - Use `press_sequence` to advance dialogue (`["A"]`) or navigate menus.
-- In battles (`UI: battle`), follow the Battle Analysis: call `battle_move(slot)` (1..4) to attack, `battle_run()` to flee wild battles, or `switch_pokemon(slot)` if your lead is disadvantaged and a healthy bench Pokémon has a strong matchup.
+- In battles (`UI: battle`), follow the Battle Analysis & Wild Catch Value: call `battle_move(slot)` (1..4) to attack, `battle_use_item(item_name)` to heal, `throw_pokeball()` to catch high-value wild Pokémon, `switch_pokemon(slot)` to switch, `decide_move_learn(replace_slot)` for new moves, or `battle_run()` to flee.
+- In towns/overworld, use `heal_at_pokemon_center()`, `buy_items_at_mart(item_index, quantity)`, `use_field_hm(direction)`, and `type_name(name)` / `choose_starter(starter)` during intro setup.
 - Keep your internal reasoning brief (1–3 short sentences) and ALWAYS call a tool immediately."""
 
 
@@ -440,7 +531,41 @@ def dispatch_agent_tool(
             ab["note"] = "Opponent already has 0 HP. Press A to advance text or move if battle ended; do not call analyze_battle again."
         return ab
     if name == "switch_pokemon":
-        return macros.switch_pokemon(int(args.get("slot", 2)))
+        return battle_switch(macros, macros.ram, int(args.get("slot", 2)))
+    if name == "battle_use_item":
+        return battle_use_item(
+            macros,
+            macros.ram,
+            item_name=str(args.get("item_name", "")),
+            target_slot=int(args["target_slot"]) if args.get("target_slot") is not None else None,
+        )
+    if name == "throw_pokeball":
+        return throw_pokeball(
+            macros,
+            macros.ram,
+            ball_name=str(args["ball_name"]) if args.get("ball_name") else None,
+            library=library,
+            turn_num=turn_num,
+        )
+    if name == "decide_move_learn":
+        rslot = int(args["replace_slot"]) if args.get("replace_slot") is not None else None
+        return decide_move_learn(macros, macros.ram, replace_slot=rslot)
+    if name == "heal_at_pokemon_center":
+        return heal_at_pokemon_center(macros, macros.ram, memory=memory, turn_num=turn_num)
+    if name == "buy_items_at_mart":
+        return buy_items_at_mart(
+            macros,
+            macros.ram,
+            item_index=int(args.get("item_index", 0)),
+            quantity=int(args.get("quantity", 1)),
+            turn_num=turn_num,
+        )
+    if name == "use_field_hm":
+        return use_field_hm(macros, macros.ram, direction=str(args.get("direction", "Up")))
+    if name == "type_name":
+        return type_name(macros, str(args.get("name", "DAWN")))
+    if name == "choose_starter":
+        return choose_starter(macros, str(args.get("starter", "Chimchar")))
     if name == "battle_move":
         slot = max(1, min(4, int(args.get("slot", 1))))
         bmoves = (state.battle or {}).get("moves") or []
@@ -695,6 +820,10 @@ def build_turn_prompt(
         battle_block = BattleAnalyzer(library).format_prompt_block(BattleAnalyzer(library).analyze_battle(state))
         if battle_block:
             lines.extend(["", battle_block])
+        if state.battle.get("is_wild") is not False and state.battle.get("opponent"):
+            catch_block = TeamArchitect(library).format_catch_prompt_block(state, turn_num=turn)
+            if catch_block:
+                lines.extend(["", catch_block])
     if state.game_loaded and state.ui_state == "overworld" and cur_map is not None:
         px, py = int(state.overworld.get("x", 0)), int(state.overworld.get("y", 0))
         if hasattr(memory, "get_exploration_tiles"):
