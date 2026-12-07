@@ -469,7 +469,12 @@ def render_local_ascii_map(
         blocked.add((int(bx), int(by)))
     grass_tiles = {(int(gx), int(gy)) for gx, gy in (terrain.get("grass_tiles") or [])}
     water_tiles = {(int(wx), int(wy)) for wx, wy in (terrain.get("water_tiles") or [])}
-    ledge_tiles = {(int(lx), int(ly)) for lx, ly in (terrain.get("ledge_tiles") or [])}
+    ledge_tiles: dict[tuple[int, int], str] = {}
+    for entry in terrain.get("ledge_tiles") or []:
+        if len(entry) >= 3:
+            ledge_tiles[(int(entry[0]), int(entry[1]))] = str(entry[2])
+        else:
+            ledge_tiles[(int(entry[0]), int(entry[1]))] = "_"
 
     warp_coords = {(int(w["x"]), int(w["y"])) for w in (state.map_events.get("warps") or [])}
     npc_coords = {(int(n["x"]), int(n["y"])) for n in (state.map_events.get("npcs") or [])}
@@ -493,7 +498,7 @@ def render_local_ascii_map(
             elif pos in water_tiles:
                 ch = "~"
             elif pos in ledge_tiles:
-                ch = "_"
+                ch = ledge_tiles[pos]
             elif pos in grass_tiles:
                 ch = "g"
             elif pos in visited:
@@ -502,7 +507,7 @@ def render_local_ascii_map(
                 ch = "?"
             cells.append(ch)
         rows.append(f"y={y:>3}: " + " ".join(cells))
-    legend = "Legend: @=You W=Warp/Stairs/Door N=NPC I=Interactable #=Blocked g=Grass ~=Water _=Ledge .=Visited ?=Unexplored"
+    legend = "Legend: @=You W=Warp/Stairs/Door N=NPC I=Interactable #=Blocked g=Grass ~=Water v/^/</>/ _=Ledge .=Visited ?=Unexplored"
     return "\n".join(rows + [legend])
 
 
@@ -865,7 +870,8 @@ class PokemonPearlRAMReader:
                     elif 0x10 <= beh <= 0x17:
                         water_tiles.append([wx, wy])
                     elif 0x38 <= beh <= 0x3B:
-                        ledge_tiles.append([wx, wy])
+                        ledge_char = {0x38: ">", 0x39: "<", 0x3A: "^", 0x3B: "v"}[beh]
+                        ledge_tiles.append([wx, wy, ledge_char])
         return {
             "blocked_tiles": blocked_tiles,
             "grass_tiles": grass_tiles,

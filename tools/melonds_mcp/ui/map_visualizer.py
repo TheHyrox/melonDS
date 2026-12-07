@@ -62,6 +62,17 @@ def render_map_html(
     warps = {(int(w["x"]), int(w["y"])): w for w in (state.map_events.get("warps") or [])}
     npcs = {(int(n["x"]), int(n["y"])): n for n in (state.map_events.get("npcs") or [])}
     inters = {(int(it["x"]), int(it["y"])): it for it in (state.map_events.get("interactables") or [])}
+    terrain = getattr(state, "terrain", None) or {}
+    for bx, by in terrain.get("blocked_tiles") or []:
+        blocked.add((int(bx), int(by)))
+    grass_tiles = {(int(gx), int(gy)) for gx, gy in (terrain.get("grass_tiles") or [])}
+    water_tiles = {(int(wx), int(wy)) for wx, wy in (terrain.get("water_tiles") or [])}
+    ledge_tiles: dict[tuple[int, int], str] = {}
+    for entry in terrain.get("ledge_tiles") or []:
+        if len(entry) >= 3:
+            ledge_tiles[(int(entry[0]), int(entry[1]))] = str(entry[2])
+        else:
+            ledge_tiles[(int(entry[0]), int(entry[1]))] = "_"
 
     # Align tile grid to Gen 4's DS top-screen 3D camera:
     # player tile (px, py) is centered horizontally at x=128 (120..136) and vertically at y=70..85.5.
@@ -105,6 +116,21 @@ def render_map_html(
                     stroke = "rgba(248, 113, 113, 0.8)"
                     label = "#"
                     title = f"Blocked ({tx},{ty})"
+                elif pos in water_tiles:
+                    fill = "rgba(14, 165, 233, 0.40)"
+                    stroke = "rgba(56, 189, 248, 0.75)"
+                    label = "~"
+                    title = f"Water ({tx},{ty})"
+                elif pos in ledge_tiles:
+                    fill = "rgba(234, 179, 8, 0.42)"
+                    stroke = "rgba(250, 204, 21, 0.85)"
+                    label = ledge_tiles[pos]
+                    title = f"Ledge {label} ({tx},{ty})"
+                elif pos in grass_tiles:
+                    fill = "rgba(22, 163, 74, 0.35)"
+                    stroke = "rgba(74, 222, 128, 0.65)"
+                    label = "g"
+                    title = f"Grass ({tx},{ty})"
                 elif pos in visited:
                     fill = "rgba(56, 189, 248, 0.22)"
                     stroke = "rgba(56, 189, 248, 0.45)"
