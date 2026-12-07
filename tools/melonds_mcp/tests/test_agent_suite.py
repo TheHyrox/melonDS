@@ -2155,6 +2155,118 @@ def test_phase2_battle_catching_town_and_intro() -> None:
     print("[PASS] Phase 2 battle, catching, town logistics & intro controller tests")
 
 
+def test_colab_log_regression_fixes() -> None:
+    import play_agent
+    from action_macros import ActionMacros
+    from library import GameLibrary
+    from memory_store import MemoryStore
+    from pokemon_pearl_ram import PearlGameState, PokemonPearlRAMReader
+    from watchdog import WatchdogTick
+
+    with tempfile.TemporaryDirectory() as td:
+        mem = MemoryStore(Path(td) / "mem.sqlite")
+        try:
+            lib = GameLibrary(memory_store=mem)
+            profile = PokemonPearlRAMReader(FakeMCPClient(), library=lib).profile
+            base = 0x02200000
+
+            # 1. explore_direction('Right') clears an 8-tile vertical corridor (y=863 -> y=855)
+            mcp = FakeMCPClient()
+            mcp.write_u32(profile.base_ptr_addr, base)
+            mcp.write_u16(base + profile.map_id_offset, 342)
+            mcp.write_s16(base + profile.x_offset, 113)
+            mcp.write_s16(base + profile.y_offset, 863)
+
+            def sim_corridor(args: dict[str, Any]) -> None:
+                btns = args.get("buttons", [])
+                cx = struct.unpack("<h", mcp.ram[base - 0x02000000 + profile.x_offset : base - 0x02000000 + profile.x_offset + 2])[0]
+                cy = struct.unpack("<h", mcp.ram[base - 0x02000000 + profile.y_offset : base - 0x02000000 + profile.y_offset + 2])[0]
+                dx, dy = (1, 0) if "Right" in btns else ((-1, 0) if "Left" in btns else ((0, -1) if "Up" in btns else (0, 1)))
+                nx, ny = cx + dx, cy + dy
+                # Trees block x=112 everywhere and x=114 for y=856..863; open East at y<=855
+                if nx == 112 or (nx == 114 and ny >= 856) or ny > 863:
+                    return
+                mcp.write_s16(base + profile.x_offset, nx)
+                mcp.write_s16(base + profile.y_offset, ny)
+
+            mcp.on_inject = sim_corridor
+            reader = PokemonPearlRAMReader(mcp, library=lib, profile=profile)
+            macros = ActionMacros(mcp, reader, mem, frame_sleep=0.0)
+            res_exp = macros.explore_direction("Right", max_steps=20, run=False)
+            assert res_exp["end_pos"][1] >= 114 and res_exp["end_pos"][2] <= 855, (
+                f"Expected explore_direction('Right') to clear corridor to x=114, y<=855, got {res_exp}"
+            )
+
+            # 2. navigate_to avoids unintended warp tiles in map_events
+            mcp_w = FakeMCPClient()
+            mcp_w.write_u32(profile.base_ptr_addr, base)
+            mcp_w.write_u16(base + profile.map_id_offset, 411)
+            mcp_w.write_s16(base + profile.x_offset, 0)
+            mcp_w.write_s16(base + profile.y_offset, 0)
+
+            class _WarpReader(PokemonPearlRAMReader):
+                def read_state(self) -> PearlGameState:
+                    st = super().read_state()
+                    st.map_events = {
+                        "warps": [{"x": 1, "y": 0, "dest_map_id": 412, "dest_map_name": "House"}],
+                        "npcs": [],
+                        "interactables": [],
+                    }
+                    return st
+
+            visited_nav: list[tuple[int, int]] = []
+            def sim_warp_avoid(args: dict[str, Any]) -> None:
+                btns = args.get("buttons", [])
+                cx = struct.unpack("<h", mcp_w.ram[base - 0x02000000 + profile.x_offset : base - 0x02000000 + profile.x_offset + 2])[0]
+                cy = struct.unpack("<h", mcp_w.ram[base - 0x02000000 + profile.y_offset : base - 0x02000000 + profile.y_offset + 2])[0]
+                dx, dy = (1, 0) if "Right" in btns else ((-1, 0) if "Left" in btns else ((0, -1) if "Up" in btns else (0, 1)))
+                mcp_w.write_s16(base + profile.x_offset, cx + dx)
+                mcp_w.write_s16(base + profile.y_offset, cy + dy)
+                visited_nav.append((cx + dx, cy + dy))
+
+            mcp_w.on_inject = sim_warp_avoid
+            nav_res = ActionMacros(mcp_w, _WarpReader(mcp_w, library=lib, profile=profile), mem, frame_sleep=0.0).navigate_to(2, 0, max_steps=10)
+            assert nav_res["arrived"] is True and (1, 0) not in visited_nav, (
+                f"Expected navigate_to to route around warp (1, 0), visited={visited_nav}"
+            )
+
+            # 3. run_reflection(stall_15, use_screenshot=False) must NOT attach images
+            seen_messages: list[dict[str, Any]] = []
+            class _NoVisionLLM:
+                def chat(self, **kwargs: Any) -> dict[str, Any]:
+                    seen_messages.extend(kwargs.get("messages") or [])
+                    return {"message": {"content": '{"summary":"ok","lessons":["Head Up to y=855"]}'}}
+
+            st_r201 = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 342, "map_name": "Route 201", "x": 113, "y": 863, "facing": "Right", "badges": []},
+                can_move=True,
+            )
+            play_agent.run_reflection(
+                turn=15,
+                trigger="stall_15",
+                state=st_r201,
+                ollama=_NoVisionLLM(),
+                mcp=mcp,
+                memory=mem,
+                model="qwen3:32b",
+                use_screenshot=False,
+            )
+            assert all("images" not in m for m in seen_messages), "stall_15 attached images in RAM-only mode"
+
+            # 4. Route 201 southern corridor hint & South-border frontier exclusion
+            tick = WatchdogTick(progress_score=100.0, score_delta=0.0, turns_since_progress=5)
+            prompt = play_agent.build_turn_prompt(turn=10, state=st_r201, tick=tick, memory=mem, library=lib)
+            assert "y<=855" in prompt and "Up" in prompt, f"Expected Route 201 corridor North hint, got:\n{prompt}"
+            assert "navigate_to(x=114, y=865)" not in prompt and "y=864)" not in prompt, (
+                f"Expected Twinleaf tiles (y>=864) excluded from Route 201 frontier:\n{prompt}"
+            )
+        finally:
+            mem.close()
+    print("[PASS] Colab log regression fixes (corridor clear, warp avoid, stall_15 ram-only, R201 hint)")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -2178,6 +2290,7 @@ def main() -> int:
     test_swarm_teacher_and_exporter_improvements()
     test_phase1_overworld_and_determinism_fixes()
     test_phase2_battle_catching_town_and_intro()
+    test_colab_log_regression_fixes()
     return 0
 
 

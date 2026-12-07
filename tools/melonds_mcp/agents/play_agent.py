@@ -850,7 +850,11 @@ def build_turn_prompt(
         ]
         if blocked_dirs:
             lines.append(f"Blocked Adjacent: {', '.join(blocked_dirs)} | Open Adjacent: {', '.join(open_dirs) or 'none'}")
-        frontier = _find_nearest_frontier((px, py), visited, blocked, max_radius=30)
+        frontier_avoid: set[tuple[int, int]] = set()
+        if int(cur_map) == 342:
+            # Never suggest Twinleaf Town tiles (y >= 864) as frontiers from Route 201 (Map 342).
+            frontier_avoid = {(x, y) for x in range(px - 30, px + 31) for y in range(864, py + 31)}
+        frontier = _find_nearest_frontier((px, py), visited, blocked, max_radius=30, avoid=frontier_avoid)
         if frontier is not None:
             lines.append(f"Suggested Unexplored Tile: navigate_to(x={frontier[0]}, y={frontier[1]})")
         warps = state.map_events.get("warps") or []
@@ -990,10 +994,17 @@ def build_turn_prompt(
                 "[HINT: All houses in Twinleaf Town are already visited. Do NOT re-enter house doors — head NORTH (Up) toward the top exit around (111,864)..(113,864) to reach Route 201!]",
             ])
         elif int(cur_map) == 342:
-            lines.extend([
-                "",
-                "[HINT: You are on Route 201 (Map 342). Call explore_direction('Right', max_steps=20) to push EAST toward Sandgem Town, or explore_direction('Left', max_steps=20) toward Lake Verity.]",
-            ])
+            py_cur = int(state.overworld.get("y", 860))
+            if py_cur > 856:
+                lines.extend([
+                    "",
+                    "[HINT: You are in the southern entrance corridor of Route 201 (trees block East/West until y<=855). Push NORTH (Up) first with explore_direction('Up', max_steps=16) until y<=855, then head EAST (Right) to Sandgem Town!]",
+                ])
+            else:
+                lines.extend([
+                    "",
+                    "[HINT: You are on Route 201 (Map 342). Call explore_direction('Right', max_steps=20) to push EAST toward Sandgem Town, or explore_direction('Left', max_steps=20) toward Lake Verity.]",
+                ])
         elif warps and int(cur_map) in (412, 413, 414, 415, 416, 417):
             # Prefer exiting to Twinleaf Town (411) or downstairs (1F) rather than bouncing upstairs.
             exit_w = sorted(
@@ -1036,6 +1047,7 @@ def run_reflection(
     think: bool | None = None,
     num_ctx: int = 8192,
     num_predict: int = 2048,
+    use_screenshot: bool = True,
 ) -> dict[str, Any]:
     """Pause gameplay, review trajectory, extract 1-3 lessons, and update Knowledge Base."""
     try:
@@ -1095,7 +1107,7 @@ def run_reflection(
         )
 
         user_msg: dict[str, Any] = {"role": "user", "content": prompt}
-        if trigger == "stall_15":
+        if trigger == "stall_15" and use_screenshot:
             shot = _capture_screenshot_b64(mcp, 256)
             if shot:
                 user_msg["images"] = [shot]
@@ -1535,6 +1547,7 @@ def run_single_turn(
             think=think,
             num_ctx=num_ctx,
             num_predict=num_predict,
+            use_screenshot=use_screenshot,
         )
 
     if native_tools:

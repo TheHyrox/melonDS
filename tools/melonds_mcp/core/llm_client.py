@@ -297,7 +297,11 @@ class GeminiClient:
                 raw = self._post_json(url, payload, headers={})
                 break
             except RuntimeError as exc:
-                if "HTTP 429" in str(exc) and attempt < 2:
+                msg = str(exc)
+                is_transient = any(
+                    code in msg for code in ("HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504")
+                )
+                if is_transient and attempt < 2:
                     time.sleep(8.0 * (attempt + 1))
                     continue
                 raise

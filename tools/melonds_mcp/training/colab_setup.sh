@@ -19,8 +19,10 @@ MELONDS_BIN="${BUILD_DIR}/melonDS"
 
 mkdir -p "${BUILD_DIR}"
 
-if [[ -n "${DRIVE_BIN_DIR}" && -f "${DRIVE_BIN_DIR}/melonDS" ]]; then
-  echo "[colab_setup] Restoring cached melonDS binary from ${DRIVE_BIN_DIR}/melonDS"
+MCP_HASH=$(cat "${REPO_ROOT}/src/frontend/qt_sdl/McpControlServer.h" "${REPO_ROOT}/src/frontend/qt_sdl/McpControlServer.cpp" | sha256sum | awk '{print $1}')
+
+if [[ -n "${DRIVE_BIN_DIR}" && -f "${DRIVE_BIN_DIR}/melonDS" && -f "${DRIVE_BIN_DIR}/melonDS.mcp.sha256" && "$(cat "${DRIVE_BIN_DIR}/melonDS.mcp.sha256")" == "${MCP_HASH}" ]]; then
+  echo "[colab_setup] Restoring cached melonDS binary (hash ${MCP_HASH:0:12}) from ${DRIVE_BIN_DIR}/melonDS"
   cp "${DRIVE_BIN_DIR}/melonDS" "${MELONDS_BIN}"
   chmod +x "${MELONDS_BIN}"
   if ldd "${MELONDS_BIN}" 2>/dev/null | grep -q "not found"; then
@@ -58,7 +60,8 @@ if [[ ! -x "${MELONDS_BIN}" ]]; then
   if [[ -n "${DRIVE_BIN_DIR}" && -x "${MELONDS_BIN}" ]]; then
     mkdir -p "${DRIVE_BIN_DIR}"
     cp "${MELONDS_BIN}" "${DRIVE_BIN_DIR}/melonDS"
-    echo "[colab_setup] Cached melonDS binary to ${DRIVE_BIN_DIR}/melonDS"
+    echo "${MCP_HASH}" > "${DRIVE_BIN_DIR}/melonDS.mcp.sha256"
+    echo "[colab_setup] Cached melonDS binary (hash ${MCP_HASH:0:12}) to ${DRIVE_BIN_DIR}/melonDS"
   fi
 fi
 

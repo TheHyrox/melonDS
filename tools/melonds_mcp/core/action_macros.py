@@ -363,7 +363,7 @@ class ActionMacros:
                 escaped = False
                 for attempt in range(2):
                     sdir = perp_dirs[(perp_idx + attempt) % 2]
-                    for _ in range(2):
+                    for _ in range(min(12, max(2, max_steps - total_steps))):
                         if total_steps >= max_steps:
                             break
                         sres = self.move_steps(sdir, 1, run=run, turn_num=turn_num)
@@ -464,15 +464,20 @@ class ActionMacros:
                 }
 
             blocked = self.memory.get_blocked_tiles(start_map)
+            avoid_warps = {
+                (int(w["x"]), int(w["y"]))
+                for w in (state.map_events.get("warps") or [])
+                if (int(w["x"]), int(w["y"])) not in ((target_x, target_y), (cur_x, cur_y))
+            }
             blocked_edges = (
                 self.memory.get_blocked_edges(start_map, cur_x, cur_y)
                 if hasattr(self.memory, "get_blocked_edges")
                 else set()
             )
-            path = astar_path((cur_x, cur_y), (target_x, target_y), blocked, blocked_edges=blocked_edges)
+            path = astar_path((cur_x, cur_y), (target_x, target_y), blocked | avoid_warps, blocked_edges=blocked_edges)
             if not path and blocked:
                 # Moving NPCs can temporarily poison blocked_tiles; retry ignoring stale blocks once.
-                fallback_path = astar_path((cur_x, cur_y), (target_x, target_y), set(), blocked_edges=blocked_edges)
+                fallback_path = astar_path((cur_x, cur_y), (target_x, target_y), avoid_warps, blocked_edges=blocked_edges)
                 if fallback_path:
                     cx_f, cy_f = cur_x, cur_y
                     for d_f in fallback_path:
