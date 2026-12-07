@@ -1672,8 +1672,8 @@ def test_bag_pokedex_and_terrain_grid_ram() -> None:
     mcp.write_u16(base + prof.y_offset, 862)
     mcp.write_u32(base + prof.money_offset, 3000)
 
-    # Event flags at 0x1000 (within 384-byte window 0x0FB0..0x1130)
-    mcp.write_ram(base + 0x1000, b"\x0F")
+    # Permanent event flags at prof.event_flags_offset (within 356-byte window 0x11F8..0x135C)
+    mcp.write_ram(base + prof.event_flags_offset, b"\x0F")
 
     # Bag: Poke Ball x5 at pokeballs pocket, Potion x2 at medicine pocket
     mcp.write_ram(base + prof.bag_pokeballs_offset, struct.pack("<HH", 4, 5))
@@ -1789,7 +1789,7 @@ def test_swarm_teacher_and_exporter_improvements() -> None:
             visited_342, blocked_342 = mem.get_exploration_tiles(342, 94, 852, swarm=True)
             assert (95, 852) in visited_342, "Outdoor visited tile should pool across map ids"
             assert (96, 852) in blocked_342, "Outdoor blocked tile should pool across map ids"
-            assert _dest_already_visited(301, {342}), "Route 201 header id 301 should match visited Route 201 id 342"
+            assert _dest_already_visited(365, {366}), "Route 211 split map id 365 should match visited Route 211 id 366"
 
             # 2. FastExplorer (map, action, outcome) cycle ban
             fe = FastExplorerWorker(mock, None, None, lib, mem, wd)
@@ -2267,6 +2267,70 @@ def test_colab_log_regression_fixes() -> None:
     print("[PASS] Colab log regression fixes (corridor clear, warp avoid, stall_15 ram-only, R201 hint)")
 
 
+def test_pearl_rev5_ram_fixes() -> None:
+    lib = GameLibrary()
+    assert lib.get_map_name(311) == "Lake Verity"
+    assert lib.get_map_name(312) == "Verity Cavern"
+    assert lib.get_map_name(334) == "Verity Lakefront"
+    assert lib.get_map_name(342) == "Route 201"
+    assert lib.get_map_name(343) == "Route 202"
+    assert lib.get_map_name(391) == "Route 219"
+    assert lib.get_map_name(418) == "Sandgem Town"
+    assert lib.get_map_name(419) == "Sandgem Town Poké Mart"
+    assert lib.get_map_name(420) == "Sandgem Town Pokémon Center 1F"
+    assert lib.get_map_name(421) == "Sandgem Town Pokémon Center 2F"
+    assert lib.get_map_name(422) == "Professor Rowan's Lab"
+
+    mln_path = Path(__file__).resolve().parents[3] / "bootAfterStarterAndCaptureTutorialSaveState.mln"
+    if mln_path.is_file():
+        mln = mln_path.read_bytes()
+        ram_slice = mln[0x24 : 0x24 + 0x400000]
+        mcp = FakeMCPClient()
+        mcp.ram[:] = ram_slice
+        prof = PearlMemoryProfile()
+        reader = PokemonPearlRAMReader(mcp, library=lib, profile=prof)
+        st = reader.read_state()
+        assert st.game_loaded is True
+        assert st.overworld["map_id"] == 342
+        assert st.overworld["map_name"] == "Route 201"
+
+        npcs = st.map_events["npcs"]
+        assert len(npcs) == 7, f"Expected 7 active NPCs on Route 201, got {len(npcs)}: {npcs}"
+        coords = {(n["x"], n["y"]) for n in npcs}
+        ids = {n["id"] for n in npcs}
+        assert 255 not in ids, "Player (id=255) must not appear in NPC list"
+        for hidden_pos in ((112, 855), (104, 853), (104, 854), (165, 843), (108, 869)):
+            assert hidden_pos not in coords, f"Hidden/border NPC at {hidden_pos} leaked into {coords}"
+        assert (122, 854) in coords, f"Expected moving NPC#0 at live pos (122, 854), got {coords}"
+        assert (143, 855) in coords, f"Expected moving NPC#11 at live pos (143, 855), got {coords}"
+
+        # Story flags must ignore step counter (var[0x4020] at base+0x0FF0) and local temp flags (base+0x11F0)
+        base = struct.unpack_from("<I", ram_slice, prof.base_ptr_addr - 0x02000000)[0]
+        initial_flags = st.story_flags_count
+        mcp.write_u16(base + 0x0FF0, 999)
+        mcp.write_u8(base + 0x11F0, 0xFF)
+        st_step = reader.read_state()
+        assert st_step.story_flags_count == initial_flags, (
+            f"story_flags_count changed from {initial_flags} to {st_step.story_flags_count} on step/temp flag edit"
+        )
+
+        # Overworld Overlay 5 guard must suppress false-positive battle flags
+        for fake_val in (1, 2, 3, 4):
+            mcp.write_u8(base + prof.in_battle_offset, fake_val)
+            st_ov = reader.read_state()
+            assert st_ov.battle["active"] is False and st_ov.ui_state == "overworld", (
+                f"False-positive battle for in_battle={fake_val} while OV5 is loaded"
+            )
+
+        # When OV5 is unloaded (battle overlay loaded), in_battle=1 must still trigger battle
+        mcp.write_u32(prof.overworld_overlay_addr, 0)
+        mcp.write_u8(base + prof.in_battle_offset, 1)
+        st_bat = reader.read_state()
+        assert st_bat.battle["active"] is True and st_bat.ui_state == "battle"
+
+    print("[PASS] Pokémon Pearl Rev 5 RAM fixes (maps, live NPCs, story flags, OV5 battle guard)")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -2291,6 +2355,7 @@ def main() -> int:
     test_phase1_overworld_and_determinism_fixes()
     test_phase2_battle_catching_town_and_intro()
     test_colab_log_regression_fixes()
+    test_pearl_rev5_ram_fixes()
     return 0
 
 

@@ -120,14 +120,18 @@ class GameProfile:
     party_data_offset: int = 0x02AC
     money_offset: int = 0x028C
     badges_offset: int = 0x0296
-    event_flags_offset: int = 0x0FB0
-    event_flags_len: int = 384
+    event_flags_offset: int = 0x11F8
+    event_flags_len: int = 356
+    event_flags_raw_offset: int = 0x11F0
     map_events_offset: int = 0x23CA0
+    map_obj_mgr_ptr_offset: int | None = 0x22A00
     dialogue_ptr_offset: int = 0x29780
     task_lock_offset: int = 0x2949C
     dialogue_active_offset: int | None = None
     menu_active_offset: int | None = None
     in_battle_offset: int = 0x29C68
+    overworld_overlay_addr: int | None = 0x021D74E0
+    overworld_overlay_sig: int | None = 0x1C04B510
     enemy_pkm_ptr_offset: int = 0x29500
     enemy_pkm_struct_offset: int = 0x08
 
@@ -172,12 +176,16 @@ class GameProfile:
             "badges_offset",
             "event_flags_offset",
             "event_flags_len",
+            "event_flags_raw_offset",
             "map_events_offset",
+            "map_obj_mgr_ptr_offset",
             "dialogue_ptr_offset",
             "task_lock_offset",
             "dialogue_active_offset",
             "menu_active_offset",
             "in_battle_offset",
+            "overworld_overlay_addr",
+            "overworld_overlay_sig",
             "enemy_pkm_ptr_offset",
             "enemy_pkm_struct_offset",
             "bag_items_offset",

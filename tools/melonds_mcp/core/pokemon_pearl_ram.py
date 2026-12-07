@@ -721,13 +721,65 @@ class PokemonPearlRAMReader:
         except Exception:
             return ""
 
-    def _read_map_events(self, header_addr: int, hdr: bytes | None = None) -> dict[str, list[dict[str, Any]]]:
+    def _read_active_map_objects(self, base: int) -> list[dict[str, Any]] | None:
+        """Read live active NPCs from FieldSystem->mapObjMan, excluding hidden/player/border objects."""
+        mgr_ptr_off = getattr(self.profile, "map_obj_mgr_ptr_offset", None)
+        if mgr_ptr_off is None:
+            return None
+        try:
+            mgr_ptr = self._read_u32(base + mgr_ptr_off)
+            if not _is_valid_ds_ram_ptr(mgr_ptr):
+                return None
+            mgr_hdr = self._read_bytes(mgr_ptr, 0x128)
+            max_objects = struct.unpack_from("<I", mgr_hdr, 0x04)[0]
+            objects_ptr = struct.unpack_from("<I", mgr_hdr, 0x124)[0]
+            if not (1 <= max_objects <= 64) or not _is_valid_ds_ram_ptr(objects_ptr):
+                return None
+            raw = self._read_bytes(objects_ptr, max_objects * 0x128)
+        except Exception:
+            return None
+
+        npcs: list[dict[str, Any]] = []
+        for i in range(max_objects):
+            off = i * 0x128
+            status = struct.unpack_from("<I", raw, off + 0x00)[0]
+            # Bit 0 = active slot; Bit 9 (0x200) = hidden/invisible object.
+            if (status & 0x1) == 0 or (status & 0x200) != 0:
+                continue
+            local_id = struct.unpack_from("<I", raw, off + 0x08)[0]
+            if local_id == 0xFF:
+                continue
+            script = struct.unpack_from("<I", raw, off + 0x20)[0]
+            if script == 0xFFFF:
+                continue
+            facing_raw = struct.unpack_from("<i", raw, off + 0x28)[0]
+            cx = struct.unpack_from("<i", raw, off + 0x64)[0]
+            cz = struct.unpack_from("<i", raw, off + 0x6C)[0]
+            if 0 <= cx < 1024 and 0 <= cz < 1024:
+                npcs.append({
+                    "id": local_id,
+                    "x": cx,
+                    "y": cz,
+                    "script": script,
+                    "facing": FACING_DIRECTIONS.get(facing_raw, str(facing_raw)),
+                })
+        return npcs
+
+    def _read_map_events(
+        self,
+        header_addr: int,
+        hdr: bytes | None = None,
+        active_npcs: list[dict[str, Any]] | None = None,
+        flags_full: bytes | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
         events: dict[str, list[dict[str, Any]]] = {"warps": [], "npcs": [], "interactables": []}
         try:
             if hdr is None:
                 hdr = self._read_bytes(header_addr, 32)
             bg_n, obj_n, warp_n, _coord_n, bg_p, obj_p, warp_p, _coord_p = struct.unpack("<8I", hdr)
         except Exception:
+            if active_npcs is not None:
+                events["npcs"] = active_npcs
             return events
 
         if 1 <= warp_n <= 64 and _is_valid_ds_ram_ptr(warp_p):
@@ -760,13 +812,25 @@ class PokemonPearlRAMReader:
             except Exception:
                 pass
 
-        if 1 <= obj_n <= 64 and _is_valid_ds_ram_ptr(obj_p):
+        if active_npcs is not None:
+            events["npcs"] = active_npcs
+        elif 1 <= obj_n <= 64 and _is_valid_ds_ram_ptr(obj_p):
             try:
                 raw = self._read_bytes(obj_p, obj_n * 32)
                 for i in range(obj_n):
                     off = i * 32
                     local_id = struct.unpack_from("<H", raw, off)[0]
+                    flag = struct.unpack_from("<H", raw, off + 0x08)[0]
                     script = struct.unpack_from("<H", raw, off + 0x0A)[0]
+                    if script == 0xFFFF:
+                        continue
+                    if (
+                        flag != 0
+                        and flags_full is not None
+                        and (flag >> 3) < len(flags_full)
+                        and ((flags_full[flag >> 3] >> (flag & 7)) & 1) != 0
+                    ):
+                        continue
                     ox, oy = struct.unpack_from("<HH", raw, off + 0x18)
                     if ox < 1024 and oy < 1024:
                         events["npcs"].append({
@@ -912,6 +976,10 @@ class PokemonPearlRAMReader:
                 batch_specs.append((base + p.dialogue_active_offset, 1, "arm9"))
             if p.menu_active_offset is not None:
                 batch_specs.append((base + p.menu_active_offset, 1, "arm9"))
+            ov_addr = getattr(p, "overworld_overlay_addr", None)
+            ov_sig = getattr(p, "overworld_overlay_sig", None)
+            if ov_addr is not None and ov_sig is not None:
+                batch_specs.append((ov_addr, 4, "arm9"))
 
             chunks = self._read_bytes_batch(batch_specs)
             map_id = struct.unpack("<H", chunks[0])[0]
@@ -976,6 +1044,12 @@ class PokemonPearlRAMReader:
             menu_active = False
             if p.menu_active_offset is not None:
                 menu_active = chunks[extra_idx][0] == 1
+                extra_idx += 1
+            overworld_overlay_active = False
+            if ov_addr is not None and ov_sig is not None:
+                overworld_overlay_active = struct.unpack("<I", chunks[extra_idx])[0] == ov_sig
+            if overworld_overlay_active:
+                in_battle_candidate = False
 
             task_lock_val = struct.unpack("<I", chunks[11])[0]
             opp_party_ptr = struct.unpack("<I", chunks[12])[0]
@@ -1005,7 +1079,8 @@ class PokemonPearlRAMReader:
                 self._stale_battle_override = False
 
             in_battle = (
-                not self._stale_battle_override
+                not overworld_overlay_active
+                and not self._stale_battle_override
                 and (
                     in_battle_raw in (1, 2, 3)
                     or (in_battle_raw == 4 and opp is not None and int(opp.get("max_hp", 0)) > 0)
@@ -1074,7 +1149,21 @@ class PokemonPearlRAMReader:
                 ui_state = "overworld"
                 can_move = True
 
-            map_events = self._read_map_events(base + p.map_events_offset, hdr=map_events_hdr)
+            active_npcs = self._read_active_map_objects(base)
+            flags_full: bytes | None = None
+            if active_npcs is None:
+                raw_flags_off = getattr(p, "event_flags_raw_offset", None)
+                if raw_flags_off is not None:
+                    try:
+                        flags_full = self._read_bytes(base + raw_flags_off, 364)
+                    except Exception:
+                        flags_full = None
+            map_events = self._read_map_events(
+                base + p.map_events_offset,
+                hdr=map_events_hdr,
+                active_npcs=active_npcs,
+                flags_full=flags_full,
+            )
             bag = self._read_bag(base)
             pokedex = self._read_pokedex(base)
             terrain = self._read_terrain_grid(x, y) if ui_state == "overworld" else {}

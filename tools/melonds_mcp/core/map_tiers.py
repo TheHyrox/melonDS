@@ -10,7 +10,7 @@ from pathlib import Path
 # so interiors ("Sandgem Town Pokémon Center 1F") inherit their town's tier.
 STORY_ORDER: list[tuple[str, ...]] = [
     ("Twinleaf Town", "Twinleaf House", "Player's House", "Rival's House"),
-    ("Route 201", "Lake Verity"),
+    ("Route 201", "Lake Verity", "Verity Lakefront"),
     ("Sandgem Town", "Professor Rowan's Lab"),
     ("Route 202",),
     ("Jubilife City", "Jubilife TV", "Jubilife Condominiums", "Pokétch Co.", "Trainers' School"),
