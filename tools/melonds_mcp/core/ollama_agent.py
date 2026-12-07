@@ -95,6 +95,30 @@ class MCPStdioClient:
             self.proc.wait(timeout=3)
 
 
+class DirectEmulatorMCPAdapter:
+    """Direct TCP adapter to melonDS McpControlServer without spawning a server.py subprocess."""
+
+    def __init__(self, host: str, port: int) -> None:
+        mcp_root = str(SERVER_PY.parent)
+        if mcp_root not in sys.path:
+            sys.path.insert(0, mcp_root)
+        from server import MelonMcpServer, TOOLS
+
+        self._server = MelonMcpServer()
+        self._server.client.configure(host=host, port=port)
+        self.tools: list[dict[str, Any]] = list(TOOLS)
+
+    def start(self) -> list[dict[str, Any]]:
+        self._server.client.call("get_status")
+        return self.tools
+
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._server.handle_tool_call(name, arguments or {})
+
+    def close(self) -> None:
+        self._server.client.close()
+
+
 def mcp_tools_to_ollama(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     converted: list[dict[str, Any]] = []
     for t in tools:

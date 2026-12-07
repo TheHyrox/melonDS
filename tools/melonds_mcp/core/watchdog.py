@@ -88,6 +88,8 @@ class ProgressWatchdog:
         self._prev_state_sig = None
         self._battle_damage_reward = 0.0
         self._battles_cleared = 0
+        self.best_score = 0.0
+        self.last_score = 0.0
         self.turns_since_progress = 0
         self._last_stall_reflect_turn = -100
 
@@ -155,21 +157,37 @@ class ProgressWatchdog:
         return None
 
     def _maybe_save_best_checkpoint(self, state: Any, score: float) -> str | None:
-        """Persist a shared best_checkpoint.ml1 when a worker reaches a new map, badge, or +100 score."""
+        """Persist a shared best_checkpoint.ml1 only on true irreversible story progression."""
         ov = getattr(state, "overworld", {}) or {}
         cur_map = ov.get("map_id")
         badges_count = len(ov.get("badges", []))
+        story_flags = int(getattr(state, "story_flags_count", 0))
+        party_count = len(getattr(state, "party", []) or [])
+        cur_tier = 0
+        if cur_map is not None:
+            try:
+                from map_tiers import map_tier
+                cur_tier = map_tier(int(cur_map))
+            except Exception:
+                cur_tier = 0
+
         checkpoint_path = self._checkpoint_dir / "best_checkpoint.ml1"
         meta_path = self._checkpoint_dir / "best_checkpoint.json"
 
         persisted_score = -1.0
         persisted_badges = -1
+        persisted_max_tier = -1
+        persisted_story_flags = -1
+        persisted_party_count = -1
         persisted_maps: list[int] = []
         if meta_path.is_file():
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 persisted_score = float(meta.get("best_score", -1.0))
                 persisted_badges = int(meta.get("badges", -1))
+                persisted_max_tier = int(meta.get("max_tier", -1))
+                persisted_story_flags = int(meta.get("story_flags", -1))
+                persisted_party_count = int(meta.get("party_count", -1))
                 persisted_maps = [int(m) for m in meta.get("maps", [])]
             except Exception:
                 pass
@@ -178,8 +196,10 @@ class ProgressWatchdog:
         should_save = (
             not checkpoint_path.is_file()
             or badges_count > persisted_badges
-            or new_map_reached
-            or score >= persisted_score + 100.0
+            or cur_tier > persisted_max_tier
+            or story_flags > persisted_story_flags
+            or party_count > persisted_party_count
+            or (new_map_reached and cur_tier >= persisted_max_tier)
         )
         if not should_save:
             return None
@@ -198,6 +218,9 @@ class ProgressWatchdog:
             new_meta = {
                 "best_score": round(max(score, persisted_score), 2),
                 "badges": max(badges_count, persisted_badges),
+                "max_tier": max(cur_tier, persisted_max_tier),
+                "story_flags": max(story_flags, persisted_story_flags),
+                "party_count": max(party_count, persisted_party_count),
                 "map_id": cur_map,
                 "x": ov.get("x"),
                 "y": ov.get("y"),
@@ -268,7 +291,7 @@ class ProgressWatchdog:
         opp_max_hp = int(opp["max_hp"]) if "max_hp" in opp else 0
         party = getattr(state, "party", []) or []
         party_hp = sum(int(p.get("hp", 0)) for p in party)
-        dlg = (getattr(state, "dialogue", None) or "")[:40]
+        dlg = (getattr(state, "dialogue_text", "") or "")[:40]
 
         if game_loaded and ui_state == "overworld":
             if "map_id" in ov and "x" in ov and "y" in ov:

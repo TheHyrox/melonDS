@@ -1883,6 +1883,117 @@ def test_swarm_teacher_and_exporter_improvements() -> None:
     print("[PASS] Swarm, teacher, Gemini thinking & exporter improvements test")
 
 
+def test_phase1_overworld_and_determinism_fixes() -> None:
+    import restart_swarm
+    from export_training_data import emit_colab_bundle
+    from play_agent import build_turn_prompt
+    from pokemon_pearl_ram import PearlGameState
+    from watchdog import ProgressWatchdog, WatchdogTick
+    assert hasattr(restart_swarm, "start_swarm")
+
+    with tempfile.TemporaryDirectory() as td:
+        mem = MemoryStore(Path(td) / "mem.sqlite", worker_id="vlm-0")
+        try:
+            # 1. Outdoor tile pooling in build_turn_prompt: Twinleaf (411) @ (113, 864) must not be
+            #    suggested as an unexplored frontier when standing on Route 201 (342) @ (113, 863).
+            mem.record_visited_tile(411, 113, 864, 1)
+            mem.record_visited_tile(342, 113, 863, 2)
+            st_r201 = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={
+                    "map_id": 342,
+                    "map_name": "Route 201",
+                    "x": 113,
+                    "y": 863,
+                    "z": 0,
+                    "facing": "Up",
+                    "money": 3000,
+                    "badges": [],
+                },
+                can_move=True,
+            )
+            tick = WatchdogTick(progress_score=100.0, score_delta=0.0, turns_since_progress=0)
+            prompt = build_turn_prompt(turn=3, state=st_r201, tick=tick, memory=mem)
+            assert "navigate_to(x=113, y=864)" not in prompt, f"Border tile leaked into frontier: {prompt}"
+            assert "## RAM JSON" not in prompt, "Duplicate RAM JSON block should be removed"
+
+            # 2. ActionMacros frame counts (8 run / 16 walk), NPC non-poisoning, and directed blocked_edges.
+            mcp = FakeMCPClient()
+            profile = PearlMemoryProfile()
+            base = 0x02200000
+            mcp.write_u32(profile.base_ptr_addr, base)
+            mcp.write_u16(base + profile.map_id_offset, 342)
+            mcp.write_s16(base + profile.x_offset, 120)
+            mcp.write_s16(base + profile.y_offset, 855)
+            mcp.write_u8(base + profile.facing_offset, 3)  # Right
+
+            recorded_frames: list[int] = []
+            def sim_move(args: dict[str, Any]) -> None:
+                recorded_frames.append(int(args.get("frames", 0)))
+                btns = args.get("buttons", [])
+                cx = struct.unpack("<h", mcp.ram[base - 0x02000000 + profile.x_offset : base - 0x02000000 + profile.x_offset + 2])[0]
+                if "Right" in btns and cx == 120:
+                    mcp.write_s16(base + profile.x_offset, 121)
+
+            mcp.on_inject = sim_move
+            reader = PokemonPearlRAMReader(mcp, library=GameLibrary(), profile=profile)
+            macros = ActionMacros(mcp, reader, mem, frame_sleep=0.0)
+            macros.move_steps("Right", count=1, run=True)
+            assert recorded_frames[-1] == 8, f"Expected 8 frames for straight run step, got {recorded_frames[-1]}"
+
+            # Walk into an NPC at (122, 855) -> must NOT mark (122, 855) in blocked_tiles.
+            class _NpcReader:
+                profile = PearlMemoryProfile()
+                def read_state(self) -> PearlGameState:
+                    return PearlGameState(
+                        game_loaded=True,
+                        ui_state="overworld",
+                        overworld={"map_id": 342, "x": 121, "y": 855, "facing": "Right"},
+                        map_events={"warps": [], "npcs": [{"id": 1, "x": 122, "y": 855, "script": 1}], "interactables": []},
+                        can_move=True,
+                    )
+            macros_npc = ActionMacros(mcp, _NpcReader(), mem, frame_sleep=0.0)
+            res_npc = macros_npc.move_steps("Right", count=1, run=False)
+            assert res_npc["stopped_reason"] == "blocked"
+            assert recorded_frames[-1] == 16, f"Expected 16 frames for straight walk step, got {recorded_frames[-1]}"
+            assert (122, 855) not in mem.get_blocked_tiles(342), "NPC tile should not poison blocked_tiles"
+
+            # Directed A* edge check: block (0,0)->Right only, verify (0,0)->(1,0) routes around via (0,1)->(1,1)->(1,0).
+            edge_path = astar_path((0, 0), (1, 0), blocked=set(), blocked_edges={(0, 0, "Right")})
+            assert edge_path is not None and edge_path[0] != "Right", f"Expected directed edge bypass, got {edge_path}"
+
+            # 3. Watchdog story-milestone checkpointing & rollback re-baseline.
+            wd = ProgressWatchdog(mcp, mem, savestate_dir=Path(td) / "worker_0" / "savestates")
+            st_r201_chk = PearlGameState(
+                game_loaded=True, ui_state="overworld",
+                overworld={"map_id": 342, "x": 120, "y": 855, "badges": []},
+                party=[{"species_id": 390, "level": 5, "hp": 20, "max_hp": 20, "xp": 135}],
+                story_flags_count=5,
+            )
+            wd._maybe_save_best_checkpoint(st_r201_chk, 2000.0)
+            st_twinleaf_farm = PearlGameState(
+                game_loaded=True, ui_state="overworld",
+                overworld={"map_id": 411, "x": 105, "y": 875, "badges": []},
+                party=[{"species_id": 390, "level": 6, "hp": 22, "max_hp": 22, "xp": 300}],
+                story_flags_count=5,
+            )
+            overwrote = wd._maybe_save_best_checkpoint(st_twinleaf_farm, 3500.0)
+            assert overwrote is None, "Twinleaf XP farming must not overwrite higher-tier Route 201 checkpoint"
+            wd.best_score = 3500.0
+            wd.on_rollback()
+            assert wd.best_score == 0.0, f"Expected best_score reset on rollback, got {wd.best_score}"
+
+            # 4. Colab exporter emits tools= and train_on_responses_only.
+            tp, _ = emit_colab_bundle(Path(td) / "colab_out")
+            script_txt = tp.read_text(encoding="utf-8")
+            assert "train_on_responses_only" in script_txt
+            assert "tools=TOOLS" in script_txt
+        finally:
+            mem.close()
+    print("[PASS] Phase 1 overworld, determinism, watchdog & exporter regression tests")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -1904,6 +2015,7 @@ def main() -> int:
     test_bag_pokedex_and_terrain_grid_ram()
     test_play_agent_battle_macros()
     test_swarm_teacher_and_exporter_improvements()
+    test_phase1_overworld_and_determinism_fixes()
     return 0
 
 

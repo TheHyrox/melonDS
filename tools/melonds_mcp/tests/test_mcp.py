@@ -182,7 +182,7 @@ def test_stdio_and_mock() -> None:
         tools_resp = client.send("tools/list")
         assert tools_resp is not None
         tools = tools_resp["result"]["tools"]
-        assert len(tools) == 19, f"Expected 19 tools, got {len(tools)}"
+        assert len(tools) == 21, f"Expected 21 tools, got {len(tools)}"
         for t in tools:
             check_no_forbidden_schema_keys(t["inputSchema"], t["name"])
 

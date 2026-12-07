@@ -85,6 +85,8 @@ def main() -> int:
     parser.add_argument("--headless", action="store_true", default=True, help="Run melonDS with QT_QPA_PLATFORM=offscreen.")
     parser.add_argument("--gui", action="store_true", help="Disable offscreen mode and show melonDS windows.")
     parser.add_argument("--no-screenshot", "--ram-only", dest="no_screenshot", action="store_true", help="Run VLM in RAM-only mode.")
+    parser.add_argument("--think", dest="think", action="store_true", default=True, help="Enable thinking mode for reasoning models (default on).")
+    parser.add_argument("--no-think", dest="think", action="store_false", help="Disable thinking mode.")
     parser.add_argument("--profile", help="GameProfile ID (e.g. pearl_usa_rev5, auto) or JSON path.")
     parser.add_argument("--reflect-every", type=int, default=50, help="Run VLM reflection every N turns.")
     parser.add_argument("--escalate-model", default=os.environ.get("ESCALATE_MODEL", ""), help="Stronger model to call when VLM is stuck.")
@@ -130,18 +132,21 @@ def main() -> int:
         sys.path.insert(0, str(MCP_ROOT))
         from server import EmulatorClient
 
+        emu_procs: dict[int, tuple[subprocess.Popen[Any], list[str], Path, Path]] = {}
         for idx in range(args.workers):
             port = args.base_port + idx
             wdir = state_dir / f"worker_{idx}"
             wrom = _prepare_worker_rom(rom_path, wdir)
             err_log = (wdir / "melonds_stderr.log").open("wb")
+            emu_cmd = [melonds_bin, "--mcp-port", str(port), str(wrom)]
             proc = subprocess.Popen(
-                [melonds_bin, "--mcp-port", str(port), str(wrom)],
+                emu_cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=err_log,
                 env=emu_env,
             )
             procs.append(proc)
+            emu_procs[idx] = (proc, emu_cmd, wdir, wdir / "savestates")
             _wait_for_port("127.0.0.1", port)
             if savestate_path:
                 time.sleep(0.3)
@@ -170,6 +175,8 @@ def main() -> int:
         ]
         if args.no_screenshot:
             vlm_cmd.append("--no-screenshot")
+        if args.think:
+            vlm_cmd.append("--think")
         if args.profile:
             vlm_cmd.extend(["--profile", args.profile])
         if args.api_key:
@@ -210,6 +217,26 @@ def main() -> int:
 
         print(f"[swarm] Running {args.workers} workers sharing {shared_db}. Press Ctrl+C to stop.")
         while not stop_requested:
+            for idx, (eproc, emu_cmd, wdir, sdir) in list(emu_procs.items()):
+                if eproc.poll() is not None and not stop_requested:
+                    port = args.base_port + idx
+                    print(f"[swarm] melonDS worker_{idx} (port {port}) exited (code={eproc.returncode}); relaunching...")
+                    err_log = (wdir / "melonds_stderr.log").open("ab")
+                    new_eproc = subprocess.Popen(emu_cmd, stdout=subprocess.DEVNULL, stderr=err_log, env=emu_env)
+                    procs.append(new_eproc)
+                    emu_procs[idx] = (new_eproc, emu_cmd, wdir, sdir)
+                    try:
+                        _wait_for_port("127.0.0.1", port)
+                        rings = sorted(sdir.glob("ring_*.ml1"), key=lambda p: p.stat().st_mtime, reverse=True) if sdir.is_dir() else []
+                        ckpt = state_dir / "best_checkpoint.ml1"
+                        restore_path = str(rings[0]) if rings else (str(ckpt) if ckpt.is_file() else savestate_path)
+                        if restore_path:
+                            time.sleep(0.3)
+                            EmulatorClient("127.0.0.1", port).call("load_state", {"path": restore_path})
+                            print(f"[swarm] melonDS worker_{idx} restored from {Path(restore_path).name}")
+                    except Exception as exc:
+                        print(f"[swarm] Failed to restore melonDS worker_{idx}: {exc}")
+
             for wid, cmd in worker_specs:
                 proc = worker_procs[wid]
                 rc = proc.poll()
@@ -221,7 +248,7 @@ def main() -> int:
                         new_proc = subprocess.Popen(cmd)
                         procs.append(new_proc)
                         worker_procs[wid] = new_proc
-                    else:
+                    elif worker_restarts[wid] == 5:
                         print(f"[swarm] Worker {wid} exited (code={rc}); max restarts reached.")
                         worker_restarts[wid] = 6  # log once
             time.sleep(1.0)

@@ -30,9 +30,10 @@ from action_macros import ActionMacros
 from battle_engine import BattleAnalyzer
 from game_profiles import detect_profile_from_ram, get_profile
 from library import GameLibrary
-from llm_client import create_llm_client
+from llm_client import GeminiClient, create_llm_client
 from memory_store import MemoryStore
 from ollama_agent import (
+    DirectEmulatorMCPAdapter,
     MCPStdioClient,
     OllamaClient,
     build_prompt_tool_system,
@@ -689,17 +690,18 @@ def build_turn_prompt(
         "",
         "## RAM Summary",
         state.to_summary(),
-        "",
-        "## RAM JSON",
-        state.to_json(),
     ]
     if state.game_loaded and state.battle.get("active"):
         battle_block = BattleAnalyzer(library).format_prompt_block(BattleAnalyzer(library).analyze_battle(state))
         if battle_block:
             lines.extend(["", battle_block])
     if state.game_loaded and state.ui_state == "overworld" and cur_map is not None:
-        visited = memory.get_visited_tiles(int(cur_map))
-        blocked = memory.get_blocked_tiles(int(cur_map))
+        px, py = int(state.overworld.get("x", 0)), int(state.overworld.get("y", 0))
+        if hasattr(memory, "get_exploration_tiles"):
+            visited, blocked = memory.get_exploration_tiles(int(cur_map), px, py, swarm=False)
+        else:
+            visited = memory.get_visited_tiles(int(cur_map))
+            blocked = memory.get_blocked_tiles(int(cur_map))
         ascii_map = render_local_ascii_map(
             state,
             visited_tiles=visited,
@@ -708,7 +710,6 @@ def build_turn_prompt(
         lines.extend(["", "## Local Map", ascii_map])
         from action_macros import VALID_DIRECTIONS
         from fast_explorer import _find_nearest_frontier
-        px, py = int(state.overworld.get("x", 0)), int(state.overworld.get("y", 0))
         blocked_dirs = [
             f"{d} ({px + dx},{py + dy})"
             for d, (dx, dy) in VALID_DIRECTIONS.items()
@@ -929,8 +930,11 @@ def run_reflection(
         if state.game_loaded and state.ui_state == "overworld":
             cur_mid = int(state.overworld.get("map_id", 0))
             px, py = int(state.overworld.get("x", 0)), int(state.overworld.get("y", 0))
-            visited_set = memory.get_visited_tiles(cur_mid)
-            blocked_set = memory.get_blocked_tiles(cur_mid)
+            if hasattr(memory, "get_exploration_tiles"):
+                visited_set, blocked_set = memory.get_exploration_tiles(cur_mid, px, py, swarm=False)
+            else:
+                visited_set = memory.get_visited_tiles(cur_mid)
+                blocked_set = memory.get_blocked_tiles(cur_mid)
             from fast_explorer import _find_nearest_frontier
             frontier = _find_nearest_frontier((px, py), visited_set, blocked_set, max_radius=30)
             warps_str = ", ".join(
@@ -1502,10 +1506,15 @@ def run_single_turn(
             cur_mid = state.overworld.get("map_id")
             px, py = state.overworld.get("x"), state.overworld.get("y")
             if cur_mid is not None and px is not None and py is not None:
+                if hasattr(memory, "get_exploration_tiles"):
+                    vis_fb, blk_fb = memory.get_exploration_tiles(int(cur_mid), int(px), int(py), swarm=False)
+                else:
+                    vis_fb = memory.get_visited_tiles(int(cur_mid))
+                    blk_fb = memory.get_blocked_tiles(int(cur_mid))
                 frontier = _find_nearest_frontier(
                     (int(px), int(py)),
-                    memory.get_visited_tiles(int(cur_mid)),
-                    memory.get_blocked_tiles(int(cur_mid)),
+                    vis_fb,
+                    blk_fb,
                     max_radius=30,
                 )
                 if frontier is not None:
@@ -1727,8 +1736,11 @@ def run_single_turn(
                         visited_maps = memory.get_visited_maps()
                         warps = state.map_events.get("warps") or []
                         unvisited_warp = next((w for w in warps if int(w["dest_map_id"]) not in visited_maps), None)
-                        visited_set = memory.get_visited_tiles(cur_mid)
-                        blocked_set = memory.get_blocked_tiles(cur_mid)
+                        if hasattr(memory, "get_exploration_tiles"):
+                            visited_set, blocked_set = memory.get_exploration_tiles(cur_mid, px, py, swarm=False)
+                        else:
+                            visited_set = memory.get_visited_tiles(cur_mid)
+                            blocked_set = memory.get_blocked_tiles(cur_mid)
                         frontier = _find_nearest_frontier((px, py), visited_set, blocked_set, max_radius=30)
                         if unvisited_warp is not None and (tname != "enter_warp" or missing_coords):
                             tname = "enter_warp"
@@ -1820,6 +1832,11 @@ def run_single_turn(
     cur_x = state.overworld.get("x") if state.game_loaded else None
     cur_y = state.overworld.get("y") if state.game_loaded else None
 
+    recorded_calls = (
+        [{"name": last_action_name, "arguments": last_action_args}]
+        if last_action_name != "none"
+        else parsed_calls[:3]
+    )
     memory.record_action(turn, last_action_name, last_action_args, combined_outcome)
     memory.record_turn(
         turn=turn,
@@ -1833,7 +1850,7 @@ def run_single_turn(
         outcome=combined_outcome,
         prompt_text=user_prompt,
         assistant_thought=(assistant_msg.get("thinking") or content or "")[:1500],
-        tool_calls=parsed_calls[:3],
+        tool_calls=recorded_calls,
         score_delta=tick.score_delta,
         model_name=active_model,
         profile_id=getattr(ram_reader.profile, "profile_id", "pearl_usa_rev5"),
@@ -1897,7 +1914,7 @@ def main() -> int:
         base_url=args.api_url,
         api_key=args.api_key,
     )
-    mcp = MCPStdioClient(args.mcp_host, args.mcp_port)
+    mcp = DirectEmulatorMCPAdapter(args.mcp_host, args.mcp_port)
 
     try:
         mcp.start()

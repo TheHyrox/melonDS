@@ -289,7 +289,9 @@ QJsonObject McpControlServer::dispatch(const QString& method, const QJsonObject&
     if (method == "reset") return handleReset(errCode, errMsg);
     if (method == "set_speed") return handleSetSpeed(params, errCode, errMsg);
     if (method == "step_frames") return handleStepFrames(params, errCode, errMsg);
+    if (method == "step_action") return handleStepAction(params, errCode, errMsg);
     if (method == "read_memory") return handleReadMemory(params, errCode, errMsg);
+    if (method == "read_memory_batch") return handleReadMemoryBatch(params, errCode, errMsg);
     if (method == "write_memory") return handleWriteMemory(params, errCode, errMsg);
     if (method == "search_memory") return handleSearchMemory(params, errCode, errMsg);
     if (method == "get_registers") return handleGetRegisters(params, errCode, errMsg);
@@ -500,36 +502,64 @@ QJsonObject McpControlServer::handleSetSpeed(const QJsonObject& params, int& err
     return res;
 }
 
-QJsonObject McpControlServer::handleStepFrames(const QJsonObject& params, int& errCode, QString& errMsg)
+namespace
 {
-    EmuInstance* inst = getEmuInstance();
-    if (!inst || !inst->getEmuThread()->emuIsActive())
-    {
-        errCode = kErrNotActive;
-        errMsg = "Emulation is not active";
-        return {};
-    }
-    if (inst->hardcoreActive())
-    {
-        errCode = kErrHardcoreBlocked;
-        errMsg = "Frame stepping is disabled in RetroAchievements Hardcore mode";
-        return {};
-    }
+bool isValidMemoryDomain(const QString& domain)
+{
+    return domain == "arm9" || domain == "arm7" || domain == "main_ram" || domain == "dtcm" || domain == "itcm";
+}
+} // namespace
 
-    int count = params.contains("count") ? params.value("count").toInt(1) : 1;
-    if (count < 1 || count > 600)
+bool McpControlServer::readMemoryRange(NDS* nds, u32 address, int length, const QString& domain, std::vector<u8>& buf, QString& innerErr)
+{
+    if (!nds)
     {
-        errCode = kErrInvalidParams;
-        errMsg = "'count' must be between 1 and 600";
-        return {};
+        innerErr = "NDS core not available";
+        return false;
+    }
+    if (domain == "dtcm" && !nds->ARM9.DTCM)
+    {
+        innerErr = "ARM9 DTCM is not allocated";
+        return false;
     }
 
-    EmuThread* thread = inst->getEmuThread();
-    if (thread->emuIsRunning())
-        thread->emuPause();
+    buf.assign(static_cast<size_t>(length), 0);
+    for (int i = 0; i < length; i++)
+    {
+        u32 addr = address + static_cast<u32>(i);
+        if (domain == "arm9")
+        {
+            if (addr < nds->ARM9.ITCMSize)
+                buf[i] = nds->ARM9.ITCM[addr & (ITCMPhysicalSize - 1)];
+            else if (nds->ARM9.DTCM && (addr & nds->ARM9.DTCMMask) == nds->ARM9.DTCMBase)
+                buf[i] = nds->ARM9.DTCM[addr & (DTCMPhysicalSize - 1)];
+            else
+                buf[i] = nds->ARM9Read8(addr);
+        }
+        else if (domain == "arm7")
+        {
+            buf[i] = nds->ARM7Read8(addr);
+        }
+        else if (domain == "main_ram")
+        {
+            buf[i] = nds->MainRAM[addr & nds->MainRAMMask];
+        }
+        else if (domain == "dtcm")
+        {
+            buf[i] = nds->ARM9.DTCM[addr & (DTCMPhysicalSize - 1)];
+        }
+        else // itcm
+        {
+            buf[i] = nds->ARM9.ITCM[addr & (ITCMPhysicalSize - 1)];
+        }
+    }
+    return true;
+}
 
+u32 McpControlServer::runDeterministicFrames(EmuInstance* inst, int count)
+{
     u32 frameCount = 0;
-    thread->runOnEmuThread([&]() {
+    inst->getEmuThread()->runOnEmuThread([&]() {
         NDS* nds = inst->nds;
         if (!nds)
             return;
@@ -563,10 +593,136 @@ QJsonObject McpControlServer::handleStepFrames(const QJsonObject& params, int& e
         inst->drawScreen();
         frameCount = nds->NumFrames;
     });
+    return frameCount;
+}
+
+QJsonObject McpControlServer::handleStepFrames(const QJsonObject& params, int& errCode, QString& errMsg)
+{
+    EmuInstance* inst = getEmuInstance();
+    if (!inst || !inst->getEmuThread()->emuIsActive())
+    {
+        errCode = kErrNotActive;
+        errMsg = "Emulation is not active";
+        return {};
+    }
+    if (inst->hardcoreActive())
+    {
+        errCode = kErrHardcoreBlocked;
+        errMsg = "Frame stepping is disabled in RetroAchievements Hardcore mode";
+        return {};
+    }
+
+    int count = params.contains("count") ? params.value("count").toInt(1) : 1;
+    if (count < 1 || count > 600)
+    {
+        errCode = kErrInvalidParams;
+        errMsg = "'count' must be between 1 and 600";
+        return {};
+    }
+
+    EmuThread* thread = inst->getEmuThread();
+    if (thread->emuIsRunning())
+        thread->emuPause();
+
+    u32 frameCount = runDeterministicFrames(inst, count);
 
     QJsonObject res;
     res["ok"] = true;
     res["frames_stepped"] = count;
+    res["frame_count"] = static_cast<qint64>(frameCount);
+    return res;
+}
+
+QJsonObject McpControlServer::handleStepAction(const QJsonObject& params, int& errCode, QString& errMsg)
+{
+    EmuInstance* inst = getEmuInstance();
+    if (!inst || !inst->getEmuThread()->emuIsActive())
+    {
+        errCode = kErrNotActive;
+        errMsg = "Emulation is not active";
+        return {};
+    }
+    if (inst->hardcoreActive())
+    {
+        errCode = kErrHardcoreBlocked;
+        errMsg = "Frame stepping is disabled in RetroAchievements Hardcore mode";
+        return {};
+    }
+
+    int holdFrames = params.contains("hold_frames") ? params.value("hold_frames").toInt(0) : 0;
+    int waitFrames = params.contains("wait_frames") ? params.value("wait_frames").toInt(0) : 0;
+    if (holdFrames < 0 || holdFrames > 600 || waitFrames < 0 || waitFrames > 600 ||
+        (holdFrames + waitFrames) < 1 || (holdFrames + waitFrames) > 1200)
+    {
+        errCode = kErrInvalidParams;
+        errMsg = "'hold_frames' and 'wait_frames' must be in 0..600 with total in 1..1200";
+        return {};
+    }
+
+    u32 mask = 0;
+    bool hasButtons = params.contains("buttons");
+    if (hasButtons)
+    {
+        QJsonArray btnArr = params.value("buttons").toArray();
+        for (const QJsonValue& v : btnArr)
+        {
+            int idx = buttonIndexFromName(v.toString());
+            if (idx < 0)
+            {
+                errCode = kErrInvalidParams;
+                errMsg = QString("Unknown button name: %1").arg(v.toString());
+                return {};
+            }
+            mask |= (1u << idx);
+        }
+    }
+
+    bool hasTouch = params.contains("touch");
+    bool touchRelease = false;
+    int tx = 0, ty = 0;
+    if (hasTouch)
+    {
+        QJsonObject touch = params.value("touch").toObject();
+        if (touch.value("release").toBool(false))
+        {
+            touchRelease = true;
+        }
+        else
+        {
+            tx = touch.value("x").toInt(-1);
+            ty = touch.value("y").toInt(-1);
+            if (tx < 0 || tx > 255 || ty < 0 || ty > 191)
+            {
+                errCode = kErrInvalidParams;
+                errMsg = "Touch coordinates must be x in [0,255], y in [0,191]";
+                return {};
+            }
+        }
+    }
+
+    EmuThread* thread = inst->getEmuThread();
+    if (thread->emuIsRunning())
+        thread->emuPause();
+
+    if (hasButtons && mask != 0 && holdFrames > 0)
+        inst->setMcpButtons(mask, holdFrames);
+    if (hasTouch)
+    {
+        if (touchRelease)
+            inst->setMcpTouch(false, 0, 0, 0);
+        else if (holdFrames > 0)
+            inst->setMcpTouch(true, tx, ty, holdFrames);
+    }
+
+    int totalFrames = holdFrames + waitFrames;
+    u32 frameCount = runDeterministicFrames(inst, totalFrames);
+
+    if (params.value("resume_after").toBool(false))
+        thread->emuUnpause();
+
+    QJsonObject res;
+    res["ok"] = true;
+    res["frames_stepped"] = totalFrames;
     res["frame_count"] = static_cast<qint64>(frameCount);
     return res;
 }
@@ -598,62 +754,19 @@ QJsonObject McpControlServer::handleReadMemory(const QJsonObject& params, int& e
     }
 
     QString domain = params.value("domain").toString("arm9").trimmed().toLower();
-    if (domain != "arm9" && domain != "arm7" && domain != "main_ram" && domain != "dtcm" && domain != "itcm")
+    if (!isValidMemoryDomain(domain))
     {
         errCode = kErrInvalidParams;
         errMsg = "Invalid 'domain' (expected arm9, arm7, main_ram, dtcm, or itcm)";
         return {};
     }
 
-    std::vector<u8> buf(static_cast<size_t>(length), 0);
+    std::vector<u8> buf;
     bool ok = true;
     QString innerErr;
 
     inst->getEmuThread()->runOnEmuThread([&]() {
-        NDS* nds = inst->nds;
-        if (!nds)
-        {
-            ok = false;
-            innerErr = "NDS core not available";
-            return;
-        }
-
-        if (domain == "dtcm" && !nds->ARM9.DTCM)
-        {
-            ok = false;
-            innerErr = "ARM9 DTCM is not allocated";
-            return;
-        }
-
-        for (int i = 0; i < length; i++)
-        {
-            u32 addr = address + static_cast<u32>(i);
-            if (domain == "arm9")
-            {
-                if (addr < nds->ARM9.ITCMSize)
-                    buf[i] = nds->ARM9.ITCM[addr & (ITCMPhysicalSize - 1)];
-                else if (nds->ARM9.DTCM && (addr & nds->ARM9.DTCMMask) == nds->ARM9.DTCMBase)
-                    buf[i] = nds->ARM9.DTCM[addr & (DTCMPhysicalSize - 1)];
-                else
-                    buf[i] = nds->ARM9Read8(addr);
-            }
-            else if (domain == "arm7")
-            {
-                buf[i] = nds->ARM7Read8(addr);
-            }
-            else if (domain == "main_ram")
-            {
-                buf[i] = nds->MainRAM[addr & nds->MainRAMMask];
-            }
-            else if (domain == "dtcm")
-            {
-                buf[i] = nds->ARM9.DTCM[addr & (DTCMPhysicalSize - 1)];
-            }
-            else // itcm
-            {
-                buf[i] = nds->ARM9.ITCM[addr & (ITCMPhysicalSize - 1)];
-            }
-        }
+        ok = readMemoryRange(inst->nds, address, length, domain, buf, innerErr);
     });
 
     if (!ok)
@@ -668,6 +781,111 @@ QJsonObject McpControlServer::handleReadMemory(const QJsonObject& params, int& e
     res["domain"] = domain;
     res["length"] = length;
     res["hex"] = encodeHexUpper(buf.data(), buf.size());
+    return res;
+}
+
+QJsonObject McpControlServer::handleReadMemoryBatch(const QJsonObject& params, int& errCode, QString& errMsg)
+{
+    EmuInstance* inst = getEmuInstance();
+    if (!inst || !inst->getEmuThread()->emuIsActive())
+    {
+        errCode = kErrNotActive;
+        errMsg = "Emulation is not active";
+        return {};
+    }
+
+    if (!params.contains("reads") || !params.value("reads").isArray())
+    {
+        errCode = kErrInvalidParams;
+        errMsg = "'reads' must be a non-empty array of read descriptors";
+        return {};
+    }
+
+    QJsonArray readsArr = params.value("reads").toArray();
+    if (readsArr.isEmpty() || readsArr.size() > 64)
+    {
+        errCode = kErrInvalidParams;
+        errMsg = "'reads' must contain between 1 and 64 entries";
+        return {};
+    }
+
+    struct ReadReq
+    {
+        u32 address;
+        int length;
+        QString domain;
+    };
+    std::vector<ReadReq> reqs;
+    reqs.reserve(static_cast<size_t>(readsArr.size()));
+
+    for (const QJsonValue& v : readsArr)
+    {
+        if (!v.isObject())
+        {
+            errCode = kErrInvalidParams;
+            errMsg = "Each entry in 'reads' must be an object";
+            return {};
+        }
+        QJsonObject obj = v.toObject();
+        u32 addr = 0;
+        if (!parseU32Param(obj.value("address"), addr))
+        {
+            errCode = kErrInvalidParams;
+            errMsg = "Invalid or missing 'address' in batch entry";
+            return {};
+        }
+        int length = obj.value("length").toInt(-1);
+        if (length < 1 || length > 65536)
+        {
+            errCode = kErrInvalidParams;
+            errMsg = "'length' must be between 1 and 65536 in batch entry";
+            return {};
+        }
+        QString domain = obj.value("domain").toString("arm9").trimmed().toLower();
+        if (!isValidMemoryDomain(domain))
+        {
+            errCode = kErrInvalidParams;
+            errMsg = "Invalid 'domain' in batch entry (expected arm9, arm7, main_ram, dtcm, or itcm)";
+            return {};
+        }
+        reqs.push_back({addr, length, domain});
+    }
+
+    std::vector<std::vector<u8>> buffers(reqs.size());
+    bool ok = true;
+    QString innerErr;
+
+    inst->getEmuThread()->runOnEmuThread([&]() {
+        for (size_t i = 0; i < reqs.size(); i++)
+        {
+            if (!readMemoryRange(inst->nds, reqs[i].address, reqs[i].length, reqs[i].domain, buffers[i], innerErr))
+            {
+                ok = false;
+                return;
+            }
+        }
+    });
+
+    if (!ok)
+    {
+        errCode = kErrOperationFailed;
+        errMsg = innerErr;
+        return {};
+    }
+
+    QJsonArray results;
+    for (size_t i = 0; i < reqs.size(); i++)
+    {
+        QJsonObject item;
+        item["address"] = QString("0x%1").arg(reqs[i].address, 8, 16, QChar('0')).toUpper();
+        item["domain"] = reqs[i].domain;
+        item["length"] = reqs[i].length;
+        item["hex"] = encodeHexUpper(buffers[i].data(), buffers[i].size());
+        results.append(item);
+    }
+
+    QJsonObject res;
+    res["results"] = results;
     return res;
 }
 

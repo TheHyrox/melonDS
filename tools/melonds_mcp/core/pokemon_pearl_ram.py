@@ -601,11 +601,28 @@ class PokemonPearlRAMReader:
             before.overworld.get("y"),
         )
         for btn in ("Down", "Right"):
+            handled = False
             try:
-                self.mcp.call_tool("inject_input", {"buttons": [btn], "mode": "press", "frames": 14})
-                self.mcp.call_tool("step_frames", {"frames": 16})
+                res = self.mcp.call_tool(
+                    "step_action",
+                    {"buttons": [btn], "hold_frames": 14, "wait_frames": 16, "resume_after": True},
+                )
+                if not res.get("isError"):
+                    for blk in res.get("content", []):
+                        if blk.get("type") == "text":
+                            data = json.loads(blk["text"])
+                            if isinstance(data, dict) and data.get("ok") and "frames_stepped" in data:
+                                handled = True
+                                break
             except Exception:
                 pass
+            if not handled:
+                try:
+                    self.mcp.call_tool("inject_input", {"buttons": [btn], "mode": "press", "frames": 14})
+                    self.mcp.call_tool("step_frames", {"count": 16})
+                    self.mcp.call_tool("resume", {})
+                except Exception:
+                    pass
             after = self.read_state()
             if after.game_loaded:
                 pos_after = (
@@ -630,6 +647,31 @@ class PokemonPearlRAMReader:
                 payload = json.loads(block["text"])
                 return bytes.fromhex(payload["hex"])
         raise RuntimeError(f"No text payload from read_memory at {hex(address)}")
+
+    def _read_bytes_batch(self, specs: list[tuple[int, int, str]]) -> list[bytes]:
+        """Read multiple (address, length, domain) ranges in one RPC when supported, else fall back."""
+        if not specs:
+            return []
+        try:
+            res = self.mcp.call_tool(
+                "read_memory_batch",
+                {
+                    "reads": [
+                        {"address": hex(addr), "length": length, "domain": domain}
+                        for addr, length, domain in specs
+                    ]
+                },
+            )
+            if not res.get("isError"):
+                for block in res.get("content", []):
+                    if block.get("type") == "text":
+                        payload = json.loads(block["text"])
+                        results = payload.get("results")
+                        if isinstance(results, list) and len(results) == len(specs):
+                            return [bytes.fromhex(item["hex"]) for item in results]
+        except Exception:
+            pass
+        return [self._read_bytes(addr, length, domain) for addr, length, domain in specs]
 
     def _read_u8(self, address: int) -> int:
         return self._read_bytes(address, 1)[0]
@@ -674,10 +716,11 @@ class PokemonPearlRAMReader:
         except Exception:
             return ""
 
-    def _read_map_events(self, header_addr: int) -> dict[str, list[dict[str, Any]]]:
+    def _read_map_events(self, header_addr: int, hdr: bytes | None = None) -> dict[str, list[dict[str, Any]]]:
         events: dict[str, list[dict[str, Any]]] = {"warps": [], "npcs": [], "interactables": []}
         try:
-            hdr = self._read_bytes(header_addr, 32)
+            if hdr is None:
+                hdr = self._read_bytes(header_addr, 32)
             bg_n, obj_n, warp_n, _coord_n, bg_p, obj_p, warp_p, _coord_p = struct.unpack("<8I", hdr)
         except Exception:
             return events
@@ -842,27 +885,50 @@ class PokemonPearlRAMReader:
             return PearlGameState(game_loaded=False, ui_state="title_or_intro")
 
         try:
-            map_id = self._read_u16(base + p.map_id_offset)
+            badge_len = 2 if len(p.badge_names) > 8 else 1
+            batch_specs: list[tuple[int, int, str]] = [
+                (base + p.map_id_offset, 2, "arm9"),
+                (base + p.x_offset, 2, "arm9"),
+                (base + p.y_offset, 2, "arm9"),
+                (base + p.z_offset, 2, "arm9"),
+                (base + p.facing_offset, 1, "arm9"),
+                (base + p.money_offset, 4, "arm9"),
+                (base + p.badges_offset, badge_len, "arm9"),
+                (base + p.event_flags_offset, p.event_flags_len, "arm9"),
+                (base + p.party_count_offset, 1, "arm9"),
+                (base + p.in_battle_offset, 1, "arm9"),
+                (base + p.dialogue_ptr_offset, 4, "arm9"),
+                (base + p.task_lock_offset, 4, "arm9"),
+                (base + p.enemy_pkm_ptr_offset, 4, "arm9"),
+                (base + p.map_events_offset, 32, "arm9"),
+            ]
+            if p.dialogue_active_offset is not None:
+                batch_specs.append((base + p.dialogue_active_offset, 1, "arm9"))
+            if p.menu_active_offset is not None:
+                batch_specs.append((base + p.menu_active_offset, 1, "arm9"))
+
+            chunks = self._read_bytes_batch(batch_specs)
+            map_id = struct.unpack("<H", chunks[0])[0]
             if map_id == 0 or map_id > 600:
                 return PearlGameState(game_loaded=False, ui_state="title_or_intro")
-            x = self._read_s16(base + p.x_offset)
-            y = self._read_s16(base + p.y_offset)
-            z = self._read_s16(base + p.z_offset)
-            facing_raw = self._read_u8(base + p.facing_offset)
+            x = struct.unpack("<h", chunks[1])[0]
+            y = struct.unpack("<h", chunks[2])[0]
+            z = struct.unpack("<h", chunks[3])[0]
+            facing_raw = chunks[4][0]
             facing = FACING_DIRECTIONS.get(facing_raw, f"Unknown({facing_raw})")
 
-            money = self._read_u32(base + p.money_offset)
+            money = struct.unpack("<I", chunks[5])[0]
             if money > 999999:
                 money = 0
-            badges_mask = self._read_u16(base + p.badges_offset) if len(p.badge_names) > 8 else self._read_u8(base + p.badges_offset)
+            badges_mask = struct.unpack("<H", chunks[6])[0] if badge_len == 2 else chunks[6][0]
             badges = decode_badges(badges_mask, p.badge_names)
 
-            flags_raw = self._read_bytes(base + p.event_flags_offset, p.event_flags_len)
+            flags_raw = chunks[7]
             story_flags_count = sum(b.bit_count() for b in flags_raw)
 
             pkm_decoder = decrypt_gen5_pkm if p.generation == 5 else decrypt_gen4_pkm
             pkm_size = p.party_struct_size
-            party_count = self._read_u8(base + p.party_count_offset)
+            party_count = chunks[8][0]
             party: list[dict[str, Any]] = []
             if 1 <= party_count <= 6:
                 raw_party = self._read_bytes(base + p.party_data_offset, party_count * pkm_size)
@@ -881,33 +947,47 @@ class PokemonPearlRAMReader:
                                 mon["types"] = list(sp_info.get("types", []))
                         party.append(mon)
 
-            in_battle_raw = self._read_u8(base + p.in_battle_offset)
+            in_battle_raw = chunks[9][0]
             in_battle_candidate = in_battle_raw in (1, 2, 3, 4)
-            dialogue_text = self._read_dialogue_text(base + p.dialogue_ptr_offset)
-            dialogue_active = bool(dialogue_text) or (
-                p.dialogue_active_offset is not None
-                and self._read_u8(base + p.dialogue_active_offset) == 1
-            )
-            menu_active = (
-                p.menu_active_offset is not None
-                and self._read_u8(base + p.menu_active_offset) == 1
-            )
+            str_ptr = struct.unpack("<I", chunks[10])[0]
+            dialogue_text = ""
+            if _is_valid_ds_ram_ptr(str_ptr):
+                try:
+                    hdr = self._read_bytes(str_ptr, 8)
+                    cap, length = struct.unpack_from("<HH", hdr, 0)
+                    if 0 < cap <= 2048 and 0 < length <= cap:
+                        raw = self._read_bytes(str_ptr + 8, min(length * 2, 1024))
+                        dialogue_text = decode_gen4_text(raw)
+                except Exception:
+                    dialogue_text = ""
+
+            extra_idx = 14
+            dlg_flag = False
+            if p.dialogue_active_offset is not None:
+                dlg_flag = chunks[extra_idx][0] == 1
+                extra_idx += 1
+            dialogue_active = bool(dialogue_text) or dlg_flag
+            menu_active = False
+            if p.menu_active_offset is not None:
+                menu_active = chunks[extra_idx][0] == 1
+
+            task_lock_val = struct.unpack("<I", chunks[11])[0]
+            opp_party_ptr = struct.unpack("<I", chunks[12])[0]
+            map_events_hdr = chunks[13]
 
             opp = None
-            if in_battle_candidate:
+            if in_battle_candidate and _is_valid_ds_ram_ptr(opp_party_ptr):
                 try:
-                    opp_party_ptr = self._read_u32(base + p.enemy_pkm_ptr_offset)
-                    if _is_valid_ds_ram_ptr(opp_party_ptr):
-                        opp_raw = self._read_bytes(opp_party_ptr + p.enemy_pkm_struct_offset, pkm_size)
-                        opp = pkm_decoder(
-                            opp_raw,
-                            resolve_species=self._resolve_species,
-                            resolve_move=self._resolve_move,
-                        )
-                        if opp is not None and self.library is not None:
-                            opp_info = self.library.get_pokemon(opp["species_id"])
-                            if opp_info:
-                                opp["types"] = list(opp_info.get("types", []))
+                    opp_raw = self._read_bytes(opp_party_ptr + p.enemy_pkm_struct_offset, pkm_size)
+                    opp = pkm_decoder(
+                        opp_raw,
+                        resolve_species=self._resolve_species,
+                        resolve_move=self._resolve_move,
+                    )
+                    if opp is not None and self.library is not None:
+                        opp_info = self.library.get_pokemon(opp["species_id"])
+                        if opp_info:
+                            opp["types"] = list(opp_info.get("types", []))
                 except Exception:
                     pass
 
@@ -969,14 +1049,14 @@ class PokemonPearlRAMReader:
             elif menu_active:
                 ui_state = "menu"
                 can_move = False
-            elif self._read_u32(base + p.task_lock_offset) != 0:
+            elif task_lock_val != 0:
                 ui_state = "cutscene_or_locked"
                 can_move = False
             else:
                 ui_state = "overworld"
                 can_move = True
 
-            map_events = self._read_map_events(base + p.map_events_offset)
+            map_events = self._read_map_events(base + p.map_events_offset, hdr=map_events_hdr)
             bag = self._read_bag(base)
             pokedex = self._read_pokedex(base)
             terrain = self._read_terrain_grid(x, y) if ui_state == "overworld" else {}

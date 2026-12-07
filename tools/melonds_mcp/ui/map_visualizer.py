@@ -44,11 +44,18 @@ def render_map_html(
 ) -> str:
     """Build a self-contained HTML page showing the AI's live map perception & tracing overlay."""
     cur_map = int(state.overworld["map_id"]) if state.game_loaded else None
-    visited = memory.get_visited_tiles(cur_map) if (memory and cur_map is not None) else set()
-    blocked = memory.get_blocked_tiles(cur_map) if (memory and cur_map is not None) else set()
-
     px = int(state.overworld.get("x", 0)) if state.game_loaded else 0
     py = int(state.overworld.get("y", 0)) if state.game_loaded else 0
+    if memory and cur_map is not None:
+        if hasattr(memory, "get_exploration_tiles"):
+            visited, blocked = memory.get_exploration_tiles(cur_map, px, py, swarm=False)
+        else:
+            visited = memory.get_visited_tiles(cur_map)
+            blocked = memory.get_blocked_tiles(cur_map)
+    else:
+        visited = set()
+        blocked = set()
+
     facing = state.overworld.get("facing", "Up") if state.game_loaded else "Up"
     arrow = FACING_ARROWS.get(facing, "@")
 

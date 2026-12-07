@@ -167,6 +167,15 @@ class MemoryStore:
                 PRIMARY KEY (map_id, x, y)
             );
 
+            CREATE TABLE IF NOT EXISTS blocked_edges (
+                map_id INTEGER NOT NULL,
+                x INTEGER NOT NULL,
+                y INTEGER NOT NULL,
+                direction TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (map_id, x, y, direction)
+            );
+
             CREATE TABLE IF NOT EXISTS turns (
                 worker_id TEXT NOT NULL,
                 turn INTEGER NOT NULL,
@@ -507,6 +516,38 @@ class MemoryStore:
             (map_id,),
         ).fetchall()
         return {(int(r["x"]), int(r["y"])) for r in rows}
+
+    def mark_blocked_edge(self, map_id: int, x: int, y: int, direction: str) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO blocked_edges (map_id, x, y, direction, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (map_id, x, y, direction, _utc_now()),
+        )
+        self.conn.commit()
+
+    def unmark_blocked_edge(self, map_id: int, x: int, y: int, direction: str) -> None:
+        if is_global_coord(x, y):
+            self.conn.execute(
+                "DELETE FROM blocked_edges WHERE x = ? AND y = ? AND direction = ?",
+                (x, y, direction),
+            )
+        else:
+            self.conn.execute(
+                "DELETE FROM blocked_edges WHERE map_id = ? AND x = ? AND y = ? AND direction = ?",
+                (map_id, x, y, direction),
+            )
+        self.conn.commit()
+
+    def get_blocked_edges(self, map_id: int, x: int | None = None, y: int | None = None) -> set[tuple[int, int, str]]:
+        if x is not None and y is not None and is_global_coord(x, y):
+            rows = self.conn.execute(
+                f"SELECT DISTINCT x, y, direction FROM blocked_edges WHERE (x >= {GLOBAL_COORD_MIN} OR y >= {GLOBAL_COORD_MIN})"
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT x, y, direction FROM blocked_edges WHERE map_id = ?",
+                (map_id,),
+            ).fetchall()
+        return {(int(r["x"]), int(r["y"]), str(r["direction"])) for r in rows}
 
     # --- Outdoor (seamless overworld) helpers -------------------------------------------------
     # Sinnoh outdoor maps (towns/routes) report world-matrix coordinates (e.g. Route 201 ~ (100, 850)),

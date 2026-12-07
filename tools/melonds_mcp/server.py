@@ -272,6 +272,29 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "step_action",
+        "description": "Deterministically inject buttons/touch and step hold_frames + wait_frames synchronously while paused.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "buttons": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["A", "B", "Select", "Start", "Right", "Left", "Up", "Down", "R", "L", "X", "Y"],
+                    },
+                    "description": "DS buttons to hold during hold_frames.",
+                },
+                "touch_x": _prop("integer", "Touchscreen X coordinate (0..255)."),
+                "touch_y": _prop("integer", "Touchscreen Y coordinate (0..191)."),
+                "touch_release": _prop("boolean", "Set true to release touchscreen."),
+                "hold_frames": _prop("integer", "Frames to hold input (0..600)."),
+                "wait_frames": _prop("integer", "Additional frames to advance after releasing input (0..600)."),
+                "resume_after": _prop("boolean", "Resume emulation after stepping (default false)."),
+            },
+        },
+    },
+    {
         "name": "set_speed",
         "description": "Toggle fast-forward or frame-rate limiting.",
         "inputSchema": {
@@ -302,6 +325,29 @@ TOOLS: list[dict[str, Any]] = [
                 ),
             },
             "required": ["address", "length"],
+        },
+    },
+    {
+        "name": "read_memory_batch",
+        "description": "Read multiple memory ranges in a single emulator thread lock.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reads": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "address": _prop("string", "32-bit address."),
+                            "length": _prop("integer", "Byte length (1..65536)."),
+                            "domain": _prop("string", "Memory domain (default 'arm9')."),
+                        },
+                        "required": ["address", "length"],
+                    },
+                    "description": "List of 1..64 memory read descriptors.",
+                },
+            },
+            "required": ["reads"],
         },
     },
     {
@@ -514,6 +560,32 @@ class MelonMcpServer:
                 params["count"] = int(args["count"])
             return self._text(self.client.call("step_frames", params))
 
+        if name == "step_action":
+            params = {}
+            if "buttons" in args and args["buttons"] is not None:
+                btns = args["buttons"]
+                if isinstance(btns, str):
+                    params["buttons"] = [b.strip() for b in btns.split(",") if b.strip()]
+                else:
+                    params["buttons"] = [str(b) for b in btns]
+            if args.get("touch_release"):
+                params["touch"] = {"release": True}
+            elif "touch_x" in args and "touch_y" in args:
+                params["touch"] = {"x": int(args["touch_x"]), "y": int(args["touch_y"])}
+            elif isinstance(args.get("touch"), dict):
+                t = args["touch"]
+                if t.get("release"):
+                    params["touch"] = {"release": True}
+                elif "x" in t and "y" in t:
+                    params["touch"] = {"x": int(t["x"]), "y": int(t["y"])}
+            if "hold_frames" in args and args["hold_frames"] is not None:
+                params["hold_frames"] = int(args["hold_frames"])
+            if "wait_frames" in args and args["wait_frames"] is not None:
+                params["wait_frames"] = int(args["wait_frames"])
+            if "resume_after" in args:
+                params["resume_after"] = bool(args["resume_after"])
+            return self._text(self.client.call("step_action", params))
+
         if name == "set_speed":
             params = {}
             if "fast_forward" in args:
@@ -533,6 +605,17 @@ class MelonMcpServer:
                 res["value"] = decode_memory_bytes(raw, fmt)
                 res["format"] = fmt
             return self._text(res)
+
+        if name == "read_memory_batch":
+            reads_in = args.get("reads") or []
+            reads_out = []
+            for r in reads_in:
+                reads_out.append({
+                    "address": parse_address(r["address"]),
+                    "length": int(r["length"]),
+                    "domain": str(r.get("domain", "arm9")),
+                })
+            return self._text(self.client.call("read_memory_batch", {"reads": reads_out}))
 
         if name == "write_memory":
             addr = parse_address(args["address"])

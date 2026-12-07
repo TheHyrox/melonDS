@@ -19,6 +19,8 @@
 #ifndef MCPCONTROLSERVER_H
 #define MCPCONTROLSERVER_H
 
+#include <vector>
+
 #include <QByteArray>
 #include <QHash>
 #include <QJsonObject>
@@ -27,7 +29,10 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 
+#include "types.h"
+
 class EmuInstance;
+namespace melonDS { class NDS; }
 
 class McpControlServer : public QObject
 {
@@ -60,7 +65,9 @@ private:
     QJsonObject handleReset(int& errCode, QString& errMsg);
     QJsonObject handleSetSpeed(const QJsonObject& params, int& errCode, QString& errMsg);
     QJsonObject handleStepFrames(const QJsonObject& params, int& errCode, QString& errMsg);
+    QJsonObject handleStepAction(const QJsonObject& params, int& errCode, QString& errMsg);
     QJsonObject handleReadMemory(const QJsonObject& params, int& errCode, QString& errMsg);
+    QJsonObject handleReadMemoryBatch(const QJsonObject& params, int& errCode, QString& errMsg);
     QJsonObject handleWriteMemory(const QJsonObject& params, int& errCode, QString& errMsg);
     QJsonObject handleSearchMemory(const QJsonObject& params, int& errCode, QString& errMsg);
     QJsonObject handleGetRegisters(const QJsonObject& params, int& errCode, QString& errMsg);
@@ -70,6 +77,9 @@ private:
     QJsonObject handleInjectInput(const QJsonObject& params, int& errCode, QString& errMsg);
     QJsonObject handleClearInput(int& errCode, QString& errMsg);
     QJsonObject handleTakeScreenshot(const QJsonObject& params, int& errCode, QString& errMsg);
+
+    static melonDS::u32 runDeterministicFrames(EmuInstance* inst, int count);
+    static bool readMemoryRange(melonDS::NDS* nds, melonDS::u32 address, int length, const QString& domain, std::vector<melonDS::u8>& buf, QString& innerErr);
 
     QTcpServer* server = nullptr;
     QHash<QTcpSocket*, QByteArray> clientBuffers;

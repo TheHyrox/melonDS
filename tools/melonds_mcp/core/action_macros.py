@@ -50,12 +50,14 @@ def astar_path(
     goal: tuple[int, int],
     blocked: set[tuple[int, int]],
     max_nodes: int = 2500,
+    blocked_edges: set[tuple[int, int, str]] | None = None,
 ) -> list[str] | None:
-    """Find a 4-directional grid path from start to goal avoiding blocked tiles."""
+    """Find a 4-directional grid path from start to goal avoiding blocked tiles and directed blocked edges."""
     if start == goal:
         return []
     if goal in blocked:
         return None
+    edge_blocks = blocked_edges or set()
 
     min_x = min(start[0], goal[0]) - 20
     max_x = max(start[0], goal[0]) + 20
@@ -87,6 +89,8 @@ def astar_path(
         visited += 1
 
         for dname, (dx, dy) in VALID_DIRECTIONS.items():
+            if (cur[0], cur[1], dname) in edge_blocks:
+                continue
             nxt = (cur[0] + dx, cur[1] + dy)
             if not (min_x <= nxt[0] <= max_x and min_y <= nxt[1] <= max_y):
                 continue
@@ -144,6 +148,30 @@ class ActionMacros:
             return
         time.sleep(frames * self.frame_sleep)
 
+    def _step_or_inject(self, buttons: list[str], hold_frames: int, wait_frames: int = 4) -> None:
+        """Execute input deterministically via step_action when supported, else fall back to inject_input + sleep."""
+        try:
+            res = self.mcp.call_tool(
+                "step_action",
+                {
+                    "buttons": buttons,
+                    "hold_frames": hold_frames,
+                    "wait_frames": wait_frames,
+                    "resume_after": True,
+                },
+            )
+            if not res.get("isError"):
+                import json as _json
+                for blk in res.get("content", []):
+                    if blk.get("type") == "text":
+                        data = _json.loads(blk["text"])
+                        if isinstance(data, dict) and data.get("ok") and "frames_stepped" in data:
+                            return
+        except Exception:
+            pass
+        self.mcp.call_tool("inject_input", {"buttons": buttons, "mode": "press", "frames": hold_frames})
+        self._sleep_frames(hold_frames + wait_frames)
+
     def move_steps(
         self,
         direction: str,
@@ -155,7 +183,7 @@ class ActionMacros:
         dname = _canonical_direction(direction)
         dx, dy = VALID_DIRECTIONS[dname]
         steps_req = max(1, min(20, int(count)))
-        hold_frames = 16
+        opposite = {"Up": "Down", "Down": "Up", "Left": "Right", "Right": "Left"}
         buttons = [dname, "B"] if run else [dname]
 
         state = self.ram.read_state()
@@ -180,11 +208,17 @@ class ActionMacros:
             prev_x = state.overworld.get("x") if state.game_loaded else None
             prev_y = state.overworld.get("y") if state.game_loaded else None
             prev_map = state.overworld.get("map_id") if state.game_loaded else None
+            prev_facing = state.overworld.get("facing") if state.game_loaded else None
 
-            self.mcp.call_tool("inject_input", {"buttons": buttons, "mode": "press", "frames": hold_frames})
-            self._sleep_frames(hold_frames + 4)
+            turning = bool(prev_facing and prev_facing != dname)
+            if run:
+                hold_frames = 12 if turning else 8
+            else:
+                hold_frames = 22 if turning else 16
 
+            self._step_or_inject(buttons, hold_frames=hold_frames, wait_frames=4)
             new_state = self.ram.read_state()
+
             if not state.game_loaded:
                 completed += 1
                 state = new_state
@@ -198,6 +232,7 @@ class ActionMacros:
             new_map = new_state.overworld.get("map_id")
             new_x = new_state.overworld.get("x")
             new_y = new_state.overworld.get("y")
+            new_facing = new_state.overworld.get("facing")
 
             if new_map != prev_map:
                 completed += 1
@@ -207,14 +242,58 @@ class ActionMacros:
                 break
 
             if new_x == prev_x and new_y == prev_y:
+                # If we only turned in place to face the target direction, step once more before declaring blocked.
+                if prev_facing != dname and new_facing == dname:
+                    self._step_or_inject(buttons, hold_frames=(8 if run else 16), wait_frames=4)
+                    retry_state = self.ram.read_state()
+                    if not retry_state.game_loaded or retry_state.ui_state != "overworld":
+                        stopped_reason = f"ui_changed:{retry_state.ui_state}"
+                        state = retry_state
+                        break
+                    new_map = retry_state.overworld.get("map_id")
+                    new_x = retry_state.overworld.get("x")
+                    new_y = retry_state.overworld.get("y")
+                    new_state = retry_state
+                    if new_map != prev_map:
+                        completed += 1
+                        self.memory.record_visited_tile(new_map, new_x, new_y, turn_num)
+                        stopped_reason = f"map_changed:{prev_map}->{new_map}"
+                        state = new_state
+                        break
+
+            if new_x == prev_x and new_y == prev_y:
                 if prev_x is not None and prev_y is not None and prev_map is not None:
-                    self.memory.mark_blocked_tile(prev_map, prev_x + dx, prev_y + dy)
+                    target_tx, target_ty = prev_x + dx, prev_y + dy
+                    npc_blocking = any(
+                        int(n.get("x", -999)) == target_tx and int(n.get("y", -999)) == target_ty
+                        for n in (state.map_events.get("npcs") or [])
+                    )
+                    if not npc_blocking:
+                        self.memory.mark_blocked_tile(prev_map, target_tx, target_ty)
+                        if hasattr(self.memory, "mark_blocked_edge"):
+                            self.memory.mark_blocked_edge(prev_map, prev_x, prev_y, dname)
                 stopped_reason = "blocked"
                 state = new_state
                 break
 
             completed += 1
+            # Detect 2-tile ledge jump: unmark middle tile and record reverse direction as blocked edge.
+            if (
+                prev_x is not None
+                and prev_y is not None
+                and new_x is not None
+                and new_y is not None
+                and (abs(new_x - prev_x) == 2 or abs(new_y - prev_y) == 2)
+            ):
+                mid_x = (prev_x + new_x) // 2
+                mid_y = (prev_y + new_y) // 2
+                self.memory.unmark_blocked_tile(new_map, mid_x, mid_y)
+                if hasattr(self.memory, "mark_blocked_edge"):
+                    self.memory.mark_blocked_edge(new_map, new_x, new_y, opposite[dname])
+
             self.memory.unmark_blocked_tile(new_map, new_x, new_y)
+            if prev_x is not None and prev_y is not None and hasattr(self.memory, "unmark_blocked_edge"):
+                self.memory.unmark_blocked_edge(prev_map, prev_x, prev_y, dname)
             self.memory.record_visited_tile(new_map, new_x, new_y, turn_num)
             state = new_state
 
@@ -385,10 +464,15 @@ class ActionMacros:
                 }
 
             blocked = self.memory.get_blocked_tiles(start_map)
-            path = astar_path((cur_x, cur_y), (target_x, target_y), blocked)
+            blocked_edges = (
+                self.memory.get_blocked_edges(start_map, cur_x, cur_y)
+                if hasattr(self.memory, "get_blocked_edges")
+                else set()
+            )
+            path = astar_path((cur_x, cur_y), (target_x, target_y), blocked, blocked_edges=blocked_edges)
             if not path and blocked:
                 # Moving NPCs can temporarily poison blocked_tiles; retry ignoring stale blocks once.
-                fallback_path = astar_path((cur_x, cur_y), (target_x, target_y), set())
+                fallback_path = astar_path((cur_x, cur_y), (target_x, target_y), set(), blocked_edges=blocked_edges)
                 if fallback_path:
                     cx_f, cy_f = cur_x, cur_y
                     for d_f in fallback_path:

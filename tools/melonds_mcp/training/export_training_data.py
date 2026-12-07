@@ -22,7 +22,8 @@ _MCP_ROOT = Path(__file__).resolve().parents[1]
 for _p in (_MCP_ROOT, _MCP_ROOT / "core", _MCP_ROOT / "agents", _MCP_ROOT / "ui"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
-from play_agent import BASE_SYSTEM_PROMPT, RAM_ONLY_SYSTEM_PROMPT
+from play_agent import AGENT_TOOLS, BASE_SYSTEM_PROMPT, RAM_ONLY_SYSTEM_PROMPT
+from ollama_agent import mcp_tools_to_ollama
 
 BAD_OUTCOME_SUBSTRINGS: tuple[str, ...] = (
     "no_tool_call",
@@ -56,12 +57,14 @@ Exports merged Q4_K_M GGUF for local inference on RTX 3080 10GB via Ollama.
 
 from datasets import load_dataset
 from unsloth import FastLanguageModel
+from unsloth.chat_templates import train_on_responses_only
 from trl import SFTConfig, SFTTrainer
 
 MODEL_NAME = "Qwen/Qwen3-14B"
 DATASET_PATH = "pokemon_ds_train.jsonl"
 OUTPUT_DIR = "outputs_qwen3_14b_pokemon"
 GGUF_DIR = "gguf_qwen3_14b_pokemon"
+TOOLS = __TOOLS_JSON__
 
 model, tokenizer = FastLanguageModel.from_pretrained(
     model_name=MODEL_NAME,
@@ -85,6 +88,7 @@ dataset = load_dataset("json", data_files=DATASET_PATH, split="train")
 def format_chat(example):
     text = tokenizer.apply_chat_template(
         example["messages"],
+        tools=TOOLS,
         tokenize=False,
         add_generation_prompt=False,
     )
@@ -108,6 +112,12 @@ trainer = SFTTrainer(
         logging_steps=10,
         save_steps=200,
     ),
+)
+
+trainer = train_on_responses_only(
+    trainer,
+    instruction_part="<|im_start|>user\\n",
+    response_part="<|im_start|>assistant\\n",
 )
 
 trainer.train()
@@ -347,7 +357,8 @@ def emit_colab_bundle(target_dir: str | Path) -> tuple[Path, Path]:
     out.mkdir(parents=True, exist_ok=True)
     train_path = out / "train_qwen14b_qlora.py"
     modelfile_path = out / "Modelfile"
-    train_path.write_text(COLAB_TRAIN_SCRIPT, encoding="utf-8")
+    tools_json = json.dumps(mcp_tools_to_ollama(AGENT_TOOLS), indent=2)
+    train_path.write_text(COLAB_TRAIN_SCRIPT.replace("__TOOLS_JSON__", tools_json), encoding="utf-8")
     modelfile_path.write_text(OLLAMA_MODELFILE, encoding="utf-8")
     return train_path, modelfile_path
 
@@ -359,6 +370,7 @@ def main() -> int:
     parser.add_argument("--format", choices=["chatml", "sharegpt"], default="chatml")
     parser.add_argument("--min-score-delta", type=float, default=0.0)
     parser.add_argument("--no-zero-delta-good", action="store_true", help="Only keep turns with strictly positive score_delta.")
+    parser.add_argument("--strict-progress", action="store_true", help="Alias for --no-zero-delta-good (filter out zero-progress turns).")
     parser.add_argument("--require-prompt", action="store_true", help="Skip legacy rows missing full prompt_text.")
     parser.add_argument("--system-prompt-mode", choices=["ram_only", "default"], default="ram_only")
     parser.add_argument("--emit-colab-config", help="Optional directory to write train_qwen14b_qlora.py + Modelfile.")
@@ -369,7 +381,7 @@ def main() -> int:
         output_path=args.output,
         fmt=args.format,
         min_score_delta=args.min_score_delta,
-        include_zero_delta_good=not args.no_zero_delta_good,
+        include_zero_delta_good=not (args.no_zero_delta_good or args.strict_progress),
         require_prompt=args.require_prompt,
         system_prompt_mode=args.system_prompt_mode,
     )
