@@ -927,23 +927,30 @@ class PokemonPearlRAMReader:
                     ])
                     slots = struct.unpack("<4I", meta_chunks[0])
                     matrix_w, matrix_h = struct.unpack("<2I", meta_chunks[1])
-                    if matrix_w == 1 and matrix_h == 1:
-                        chunk_specs = [(0, 0, slots[0])]
-                    else:
-                        cx, cy = px // 32, py // 32
-                        rx, ry = px % 32, py % 32
-                        tl_cx = cx if rx >= 16 else cx - 1
-                        tl_cy = cy if ry >= 16 else cy - 1
-                        chunk_specs = [
-                            (tl_cx + dx, tl_cy + dy, slots[dy * 2 + dx])
-                            for dy in range(2)
-                            for dx in range(2)
-                        ]
+                    cx, cy = px // 32, py // 32
+                    rx, ry = px % 32, py % 32
+                    tl_cx = cx if rx >= 16 else cx - 1
+                    tl_cy = cy if ry >= 16 else cy - 1
+                    chunk_specs = [
+                        (tl_cx + dx, tl_cy + dy, slots[dy * 2 + dx])
+                        for dy in range(2)
+                        for dx in range(2)
+                    ]
                     valid_specs = [(ccx, ccy, ptr) for ccx, ccy, ptr in chunk_specs if _is_valid_ds_ram_ptr(ptr)]
                     if valid_specs:
                         raw_bufs = self._read_bytes_batch([(ptr, 2048, "arm9") for _, _, ptr in valid_specs])
                         for (ccx, ccy, _), buf in zip(valid_specs, raw_bufs):
                             chunk_map[(ccx, ccy)] = buf
+                        # 1x1 interior maps may keep chunk (0, 0) in another slot (e.g. slots[3]) if px/py >= 16.
+                        if matrix_w == 1 and matrix_h == 1:
+                            c00 = chunk_map.get((0, 0))
+                            if c00 is None or c00 == b"\xff" * 2048:
+                                other_ptrs = [ptr for ptr in slots if _is_valid_ds_ram_ptr(ptr)]
+                                if other_ptrs:
+                                    for buf in self._read_bytes_batch([(ptr, 2048, "arm9") for ptr in other_ptrs]):
+                                        if buf != b"\xff" * 2048:
+                                            chunk_map[(0, 0)] = buf
+                                            break
             except Exception:
                 chunk_map = {}
 

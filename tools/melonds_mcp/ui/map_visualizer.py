@@ -40,7 +40,7 @@ def render_map_html(
     screenshot_b64: str | None = None,
     turn: int = 0,
     progress_score: float = 0.0,
-    auto_refresh_sec: int = 2,
+    auto_refresh_sec: int = 0.5,
 ) -> str:
     """Build a self-contained HTML page showing the AI's live map perception & tracing overlay."""
     cur_map = int(state.overworld["map_id"]) if state.game_loaded else None
@@ -217,7 +217,7 @@ def write_map_html(
     screenshot_b64: str | None = None,
     turn: int = 0,
     progress_score: float = 0.0,
-    auto_refresh_sec: int = 2,
+    auto_refresh_sec: int = 0.5,
 ) -> Path:
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -279,7 +279,7 @@ def main() -> int:
                 memory=mem,
                 screenshot_b64=shot_b64,
                 turn=turn,
-                auto_refresh_sec=1 if args.watch else 0,
+                auto_refresh_sec=0.5 if args.watch else 0,
             )
             print(f"[map_visualizer] Wrote {out} (ui={state.ui_state})")
             if not args.watch:
