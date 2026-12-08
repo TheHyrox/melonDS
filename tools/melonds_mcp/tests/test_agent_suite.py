@@ -2331,6 +2331,202 @@ def test_pearl_rev5_ram_fixes() -> None:
     print("[PASS] Pokémon Pearl Rev 5 RAM fixes (maps, live NPCs, story flags, OV5 battle guard)")
 
 
+def test_phase1_map_graph_and_open_border_navigation() -> None:
+    from map_tiers import map_tier
+    from navigator import OverworldNavigator
+    from play_agent import AGENT_TOOLS, build_turn_prompt, dispatch_agent_tool
+    from watchdog import ProgressWatchdog, WatchdogTick
+
+    with tempfile.TemporaryDirectory() as td:
+        mem = MemoryStore(Path(td) / "phase1_nav.sqlite")
+        lib = GameLibrary(memory_store=mem)
+
+        # 1. Verify sinnoh_maps.json graph & map_tiers separation and early-game corridor connectivity
+        assert map_tier(418) > map_tier(342) > map_tier(411)
+        corridor = [411, 342, 418, 343, 3, 344, 258, 45]
+        for a, b in zip(corridor, corridor[1:]):
+            p_fwd = lib.find_map_path(a, b)
+            p_rev = lib.find_map_path(b, a)
+            assert p_fwd is not None and len(p_fwd) == 1, f"Missing edge {a} -> {b}: {p_fwd}"
+            assert p_rev is not None and len(p_rev) == 1, f"Missing edge {b} -> {a}: {p_rev}"
+
+        sg_borders = lib.get_open_borders(418)
+        sg_warps = lib.get_map_warps(418)
+        assert any(int(b["target_map_id"]) == 343 and b["direction"] == "Up" for b in sg_borders)
+        assert not any(int(w["target_map_id"]) == 343 for w in sg_warps)
+        assert any(int(w["target_map_id"]) == 420 for w in sg_warps)
+
+        # 2. Verification Gate 1: Sandgem Town (418) -> Route 202 (343) without entering any house
+        prof = PearlMemoryProfile()
+        base = 0x02200000
+        sandgem_doors = {
+            (172, 842): (422, "Professor Rowan's Lab"),
+            (175, 840): (420, "Sandgem Town Pokémon Center 1F"),
+            (178, 842): (419, "Sandgem Town Poké Mart"),
+            (175, 838): (423, "Dawn/Lucas's House 1F"),
+        }
+        sandgem_blocked = {(174, 839), (175, 839), (176, 839)}
+
+        class _SandgemMCP(FakeMCPClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.entered_doors: list[int] = []
+
+            def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+                res = super().call_tool(name, arguments)
+                if name == "inject_input":
+                    args = arguments or {}
+                    btns = args.get("buttons") or []
+                    off_base = base - 0x02000000
+                    cur_map = int.from_bytes(bytes(self.ram[off_base + prof.map_id_offset : off_base + prof.map_id_offset + 2]), "little")
+                    cx = int.from_bytes(bytes(self.ram[off_base + prof.x_offset : off_base + prof.x_offset + 2]), "little", signed=True)
+                    cy = int.from_bytes(bytes(self.ram[off_base + prof.y_offset : off_base + prof.y_offset + 2]), "little", signed=True)
+                    dx, dy = 0, 0
+                    if "Up" in btns:
+                        dy = -1
+                    elif "Down" in btns:
+                        dy = 1
+                    elif "Left" in btns:
+                        dx = -1
+                    elif "Right" in btns:
+                        dx = 1
+                    if dx or dy:
+                        nx, ny = cx + dx, cy + dy
+                        if (nx, ny) not in sandgem_blocked:
+                            self.write_s16(base + prof.x_offset, nx)
+                            self.write_s16(base + prof.y_offset, ny)
+                            if (nx, ny) in sandgem_doors and cur_map == 418:
+                                dest_id, _ = sandgem_doors[(nx, ny)]
+                                self.entered_doors.append(dest_id)
+                                self.write_u16(base + prof.map_id_offset, dest_id)
+                            elif cur_map == 418 and 170 <= nx <= 180 and ny <= 831:
+                                self.write_u16(base + prof.map_id_offset, 343)
+                            elif cur_map == 342 and nx >= 160 and 842 <= ny <= 854:
+                                self.write_u16(base + prof.map_id_offset, 418)
+                return res
+
+        class _DoorReader(PokemonPearlRAMReader):
+            def _read_map_events(self, map_events_addr: int, hdr: bytes | None = None, **kwargs: Any) -> dict[str, list[dict[str, Any]]]:
+                return {
+                    "warps": [
+                        {"x": wx, "y": wy, "dest_map_id": did, "dest_map_name": dname}
+                        for (wx, wy), (did, dname) in sandgem_doors.items()
+                    ],
+                    "npcs": [{"id": 0, "x": 171, "y": 845}],
+                    "interactables": [],
+                }
+
+        mcp_sg = _SandgemMCP()
+        mcp_sg.write_u32(prof.base_ptr_addr, base)
+        mcp_sg.write_u16(base + prof.map_id_offset, 418)
+        mcp_sg.write_s16(base + prof.x_offset, 175)
+        mcp_sg.write_s16(base + prof.y_offset, 845)
+        mcp_sg.write_u32(prof.overworld_overlay_addr, prof.overworld_overlay_sig)
+        reader_sg = _DoorReader(mcp_sg, library=lib, profile=prof)
+        macros_sg = ActionMacros(mcp_sg, reader_sg, mem, frame_sleep=0.0)
+        st_sg = reader_sg.read_state()
+
+        # Verify prompt separates Open Road Exits vs Building Doors / Warps
+        wd = ProgressWatchdog(mcp_sg, mem, Path(td) / "wd_saves", savestate_interval_sec=0.0)
+        tick = WatchdogTick(progress_score=100.0, score_delta=0.0, turns_since_progress=0)
+        prompt_sg = build_turn_prompt(turn=1, state=st_sg, tick=tick, memory=mem, library=lib, watchdog=wd)
+        assert "Open Road Exits (use go_to_connected_map):" in prompt_sg
+        assert "Building Doors / Warps (use enter_building):" in prompt_sg
+        assert "Route 202 (Map 343" in prompt_sg
+
+        # Execute go_to_connected_map("Route 202") via dispatch_agent_tool
+        res_202 = dispatch_agent_tool(
+            "go_to_connected_map",
+            {"target_map_name": "Route 202", "max_steps": 40},
+            macros=macros_sg,
+            library=lib,
+            memory=mem,
+            state=st_sg,
+            turn_num=1,
+        )
+        assert res_202.get("arrived") is True, f"Failed Sandgem->Route 202: {res_202}"
+        assert res_202.get("to_map_id") == 343
+        assert mcp_sg.entered_doors == [], f"Agent entered a house door unexpectedly: {mcp_sg.entered_doors}"
+
+        # 3. Verification Gate 2: Route 201 (342) -> Sandgem Town (418)
+        mcp_r201 = _SandgemMCP()
+        mcp_r201.write_u32(prof.base_ptr_addr, base)
+        mcp_r201.write_u16(base + prof.map_id_offset, 342)
+        mcp_r201.write_s16(base + prof.x_offset, 152)
+        mcp_r201.write_s16(base + prof.y_offset, 848)
+        mcp_r201.write_u32(prof.overworld_overlay_addr, prof.overworld_overlay_sig)
+        reader_r201 = PokemonPearlRAMReader(mcp_r201, library=lib, profile=prof)
+        macros_r201 = ActionMacros(mcp_r201, reader_r201, mem, frame_sleep=0.0)
+        st_r201 = reader_r201.read_state()
+        res_sg = dispatch_agent_tool(
+            "go_to_connected_map",
+            {"target_map_name": "Sandgem Town", "max_steps": 30},
+            macros=macros_r201,
+            library=lib,
+            memory=mem,
+            state=st_r201,
+            turn_num=2,
+        )
+        assert res_sg.get("arrived") is True, f"Failed Route 201->Sandgem: {res_sg}"
+        assert res_sg.get("to_map_id") == 418
+
+        # 4. enter_building("Pokémon Center") enters the Pokémon Center (418 -> 420)
+        mcp_b = _SandgemMCP()
+        mcp_b.write_u32(prof.base_ptr_addr, base)
+        mcp_b.write_u16(base + prof.map_id_offset, 418)
+        mcp_b.write_s16(base + prof.x_offset, 175)
+        mcp_b.write_s16(base + prof.y_offset, 843)
+        mcp_b.write_u32(prof.overworld_overlay_addr, prof.overworld_overlay_sig)
+        reader_b = _DoorReader(mcp_b, library=lib, profile=prof)
+        macros_b = ActionMacros(mcp_b, reader_b, mem, frame_sleep=0.0)
+        st_b = reader_b.read_state()
+        res_pc = dispatch_agent_tool(
+            "enter_building",
+            {"building_name": "Pokémon Center"},
+            macros=macros_b,
+            library=lib,
+            memory=mem,
+            state=st_b,
+            turn_num=3,
+        )
+        assert res_pc.get("entered") is True and res_pc.get("to_map_id") == 420, f"enter_building failed: {res_pc}"
+
+        # 5. interact_target(171, 845) walks adjacent and presses A
+        mcp_i = _SandgemMCP()
+        mcp_i.write_u32(prof.base_ptr_addr, base)
+        mcp_i.write_u16(base + prof.map_id_offset, 418)
+        mcp_i.write_s16(base + prof.x_offset, 173)
+        mcp_i.write_s16(base + prof.y_offset, 845)
+        mcp_i.write_u32(prof.overworld_overlay_addr, prof.overworld_overlay_sig)
+        reader_i = _DoorReader(mcp_i, library=lib, profile=prof)
+        macros_i = ActionMacros(mcp_i, reader_i, mem, frame_sleep=0.0)
+        st_i = reader_i.read_state()
+        res_int = dispatch_agent_tool(
+            "interact_target",
+            {"x": 171, "y": 845},
+            macros=macros_i,
+            library=lib,
+            memory=mem,
+            state=st_i,
+            turn_num=4,
+        )
+        assert res_int.get("interacted") is True and res_int.get("facing") == "Left", f"interact_target failed: {res_int}"
+
+        # 6. Watchdog blacklists repeated navigation failure after 2 consecutive failures
+        assert wd.record_nav_outcome("enter_building", "Rowan's Lab", False, turn=5, reason="blocked") is None
+        warn = wd.record_nav_outcome("enter_building", "Rowan's Lab", False, turn=6, reason="blocked")
+        assert warn is not None and wd.is_nav_blacklisted("enter_building", "Rowan's Lab", turn=7)
+        assert not wd.is_nav_blacklisted("enter_building", "Rowan's Lab", turn=11)
+
+        # 7. AGENT_TOOLS exposes semantic navigation tools without directional guessing tools
+        tool_names = {t["name"] for t in AGENT_TOOLS}
+        assert {"go_to_connected_map", "enter_building", "interact_target"}.issubset(tool_names)
+        assert "move_steps" not in tool_names and "explore_direction" not in tool_names
+
+        mem.close()
+    print("[PASS] Phase 1 map graph, open-border navigation, semantic tools & watchdog blacklist tests")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -2356,6 +2552,7 @@ def main() -> int:
     test_phase2_battle_catching_town_and_intro()
     test_colab_log_regression_fixes()
     test_pearl_rev5_ram_fixes()
+    test_phase1_map_graph_and_open_border_navigation()
     return 0
 
 

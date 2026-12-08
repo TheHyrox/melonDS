@@ -463,21 +463,44 @@ class ActionMacros:
                     "reason": "arrived",
                 }
 
-            blocked = self.memory.get_blocked_tiles(start_map)
+            if hasattr(self.memory, "get_exploration_tiles"):
+                _, blocked = self.memory.get_exploration_tiles(start_map, cur_x, cur_y, swarm=False)
+                blocked = set(blocked)
+            else:
+                blocked = set(self.memory.get_blocked_tiles(start_map))
+            terrain = getattr(state, "terrain", None) or {}
+            terrain_blocked = {
+                (int(t[0]), int(t[1]))
+                for t in ((terrain.get("blocked_tiles") or []) + (terrain.get("water_tiles") or []))
+                if (int(t[0]), int(t[1])) not in ((target_x, target_y), (cur_x, cur_y))
+            }
+            npc_blocked = {
+                (int(n["x"]), int(n["y"]))
+                for n in (state.map_events.get("npcs") or [])
+                if (int(n["x"]), int(n["y"])) not in ((target_x, target_y), (cur_x, cur_y))
+            }
             avoid_warps = {
                 (int(w["x"]), int(w["y"]))
                 for w in (state.map_events.get("warps") or [])
                 if (int(w["x"]), int(w["y"])) not in ((target_x, target_y), (cur_x, cur_y))
             }
-            blocked_edges = (
+            blocked_edges = set(
                 self.memory.get_blocked_edges(start_map, cur_x, cur_y)
                 if hasattr(self.memory, "get_blocked_edges")
                 else set()
             )
-            path = astar_path((cur_x, cur_y), (target_x, target_y), blocked | avoid_warps, blocked_edges=blocked_edges)
+            for ledge in (terrain.get("ledge_tiles") or []):
+                if len(ledge) >= 3:
+                    lx, ly, jdir = int(ledge[0]), int(ledge[1]), str(ledge[2])
+                    for dname, (dx, dy) in VALID_DIRECTIONS.items():
+                        if dname != jdir:
+                            blocked_edges.add((lx - dx, ly - dy, dname))
+            all_blocked = blocked | terrain_blocked | npc_blocked | avoid_warps
+            path = astar_path((cur_x, cur_y), (target_x, target_y), all_blocked, blocked_edges=blocked_edges)
             if not path and blocked:
-                # Moving NPCs can temporarily poison blocked_tiles; retry ignoring stale blocks once.
-                fallback_path = astar_path((cur_x, cur_y), (target_x, target_y), avoid_warps, blocked_edges=blocked_edges)
+                # Moving NPCs can temporarily poison blocked_tiles; retry ignoring stale memory blocks once.
+                fallback_blocked = terrain_blocked | npc_blocked | avoid_warps
+                fallback_path = astar_path((cur_x, cur_y), (target_x, target_y), fallback_blocked, blocked_edges=blocked_edges)
                 if fallback_path:
                     cx_f, cy_f = cur_x, cur_y
                     for d_f in fallback_path:

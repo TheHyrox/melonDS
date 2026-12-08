@@ -34,6 +34,7 @@ from intro_controller import choose_starter, type_name
 from library import GameLibrary
 from llm_client import GeminiClient, create_llm_client
 from memory_store import MemoryStore
+from navigator import OverworldNavigator, format_typed_exits
 from ollama_agent import (
     DirectEmulatorMCPAdapter,
     MCPStdioClient,
@@ -57,29 +58,40 @@ DEFAULT_STATE_DIR = Path(__file__).resolve().parents[3] / "reports" / "pearl_age
 
 AGENT_TOOLS: list[dict[str, Any]] = [
     {
-        "name": "move_steps",
-        "description": "Walk or run 1..20 tiles in a cardinal direction (Up, Down, Left, Right). Stops automatically if blocked, entering battle/dialogue, or changing maps.",
+        "name": "go_to_connected_map",
+        "description": "Walk deterministically to an adjacent connected route or town via an Open Road Exit (border crossing) or connecting gate/cave, verifying the map change in RAM.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "direction": {"type": "string", "enum": ["Up", "Down", "Left", "Right"], "description": "Direction to move."},
-                "count": {"type": "integer", "description": "Number of tiles to move (1..20, default 1)."},
-                "run": {"type": "boolean", "description": "Hold B to run (default false)."},
+                "target_map_name": {"type": "string", "description": "Name or Map ID of the connected map (e.g. 'Route 202', 'Sandgem Town', 'Jubilife City')."},
+                "max_steps": {"type": "integer", "description": "Maximum steps to attempt (1..80)."},
             },
-            "required": ["direction"],
+            "required": ["target_map_name"],
         },
     },
     {
-        "name": "explore_direction",
-        "description": "Push in a cardinal direction (Up, Down, Left, Right) for up to 32 steps, automatically sidestepping around trees, fences, and obstacles until reaching a new map or battle.",
+        "name": "enter_building",
+        "description": "Walk to a Building Door / Warp (Pokémon Center, Poké Mart, Lab, House, Gym, Cave, or 'exit' to leave an interior) and step inside.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "direction": {"type": "string", "enum": ["Up", "Down", "Left", "Right"], "description": "Primary direction to push toward."},
-                "max_steps": {"type": "integer", "description": "Maximum total steps (1..32, default 16)."},
-                "run": {"type": "boolean", "description": "Hold B to run (default true)."},
+                "building_name": {"type": "string", "description": "Building or destination name (e.g. \"Professor Rowan's Lab\", 'Pokémon Center', 'exit')."},
+                "max_steps": {"type": "integer", "description": "Maximum steps to attempt (1..60)."},
             },
-            "required": ["direction"],
+            "required": ["building_name"],
+        },
+    },
+    {
+        "name": "interact_target",
+        "description": "Walk adjacent to an NPC or interactable object at (x, y), face it, and press A to talk or inspect.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "description": "Target X coordinate."},
+                "y": {"type": "integer", "description": "Target Y coordinate."},
+                "max_steps": {"type": "integer", "description": "Maximum steps to attempt (1..60)."},
+            },
+            "required": ["x", "y"],
         },
     },
     {
@@ -94,29 +106,6 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 "run": {"type": "boolean", "description": "Hold B to run (default false)."},
             },
             "required": ["x", "y"],
-        },
-    },
-    {
-        "name": "enter_warp",
-        "description": "Navigate to a Warp/Stairs/Door tile (W) at (x, y) and automatically take the extra step into it to change maps.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "x": {"type": "integer", "description": "Warp tile X coordinate."},
-                "y": {"type": "integer", "description": "Warp tile Y coordinate."},
-                "max_steps": {"type": "integer", "description": "Maximum steps to attempt (1..60, default 30)."},
-            },
-            "required": ["x", "y"],
-        },
-    },
-    {
-        "name": "talk_npc",
-        "description": "Walk adjacent to an NPC (N) from the RAM summary/Local Map, face them, and press A to talk.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "npc_id": {"type": "integer", "description": "Optional NPC ID from the RAM summary (defaults to nearest NPC)."},
-            },
         },
     },
     {
@@ -352,10 +341,11 @@ Before every turn, you receive:
 ## How to Play Efficiently (Sinnoh Region — Pokémon Pearl)
 - You are in **Sinnoh** (Twinleaf Town → Route 201 → Sandgem Town → Route 202 (north of Sandgem Town) → Jubilife City → Oreburgh). Jubilife City is beyond Route 202, north of Sandgem Town. Never invent Kanto locations like Route 22.
 - In the overworld, you receive an ASCII Local Map (`@`=You, `W`=Warp/Stairs/Door, `N`=NPC, `I`=Interactable, `#`=Blocked, `.`=Visited, `?`=Unexplored) plus exact `(x, y)` coordinates for every Warp, NPC, and Interactable!
-- To leave a room or building, call `enter_warp(x, y)` on a `W` (stairs/door) tile — it walks onto the mat and takes the extra step into the stairs/door to trigger the map change. To talk to an NPC (`N`) or inspect an object (`I`), walk next to it and press `A`.
+- To move to an adjacent route or town listed under `Open Road Exits`, call `go_to_connected_map(target_map_name)` (e.g. `go_to_connected_map(target_map_name="Route 202")` from Sandgem Town). NEVER enter a house door when trying to cross an open road border!
+- To enter a building, cave, or exit an interior listed under `Building Doors / Warps`, call `enter_building(building_name)`.
+- To talk to an NPC (`N`) or inspect an object (`I`), call `interact_target(x, y)`. Use `navigate_to(x, y)` to reach a specific tile on the current map.
 - **DO NOT** use `tap_screen` in the overworld (the bottom Pokéball is idle; touchscreen is ONLY for battles, Pokétch, or naming screens).
 - **DO NOT** call `wait_seconds` in the overworld; only use it during black-screen fades/cutscenes.
-- Use `explore_direction(direction, max_steps=16)` to push across routes (e.g. East on Route 201 toward Sandgem Town, or North on Route 202 toward Jubilife City) — it automatically sidesteps trees/obstacles. Use `move_steps` or `navigate_to(x, y)` for short/exact moves.
 - Use `press_sequence` to advance dialogue (`["A"]` or `["A", "A"]`) or navigate menus.
 - In battles (`UI: battle`), prefer `battle_move(slot)` (1..4), `battle_use_item(item_name)`, `throw_pokeball()` for valuable wild Pokémon (check Wild Catch & Team Value), `switch_pokemon(slot)`, or `battle_run()` to flee. Use `decide_move_learn(replace_slot)` for move-learn prompts.
 - In towns, use `heal_at_pokemon_center()` when low on HP/PP, `buy_items_at_mart(item_index, quantity)` for supplies, `use_field_hm(direction)` for HM obstacles, and `type_name(name)` / `choose_starter(starter)` during New Game setup.
@@ -377,9 +367,8 @@ Before every turn, you receive:
 4. Your persistent Scratchpad (goals + last actions) and relevant Long-Term Knowledge.
 
 ## How to Play Efficiently
-- To leave a room or building, call `enter_warp(x, y)` on a `W` tile. To talk to an NPC (`N`) or inspect an object (`I`), call `talk_npc` or walk next to it and press `A`.
+- Use `go_to_connected_map(target_map_name)` for `Open Road Exits`, `enter_building(building_name)` for `Building Doors / Warps`, `interact_target(x, y)` for NPCs/objects, or `navigate_to(x, y)` for exact tiles.
 - **DO NOT** use `tap_screen` or `wait_seconds` in the overworld unless fading/locked.
-- Use `explore_direction(direction, max_steps=16)` to push across routes, or `navigate_to(x, y)` / `move_steps` for exact movement.
 - Use `press_sequence` to advance dialogue (`["A"]`) or navigate menus.
 - In battles (`UI: battle`), follow the Battle Analysis & Wild Catch Value: call `battle_move(slot)` (1..4) to attack, `battle_use_item(item_name)` to heal, `throw_pokeball()` to catch high-value wild Pokémon, `switch_pokemon(slot)` to switch, `decide_move_learn(replace_slot)` for new moves, or `battle_run()` to flee.
 - In towns/overworld, use `heal_at_pokemon_center()`, `buy_items_at_mart(item_index, quantity)`, `use_field_hm(direction)`, and `type_name(name)` / `choose_starter(starter)` during intro setup.
@@ -397,6 +386,36 @@ def dispatch_agent_tool(
     turn_num: int,
 ) -> dict[str, Any]:
     """Execute one high-level agent tool and return a JSON-serializable result."""
+    if name == "go_to_connected_map":
+        target = str(args.get("target_map_name") or args.get("target") or "").strip()
+        if not target:
+            return {"arrived": False, "error": "go_to_connected_map requires 'target_map_name'."}
+        nav = OverworldNavigator(macros=macros, library=library, memory=memory)
+        return nav.go_to_connected_map(
+            target_map_name=target,
+            max_steps=int(args.get("max_steps", 48)),
+            turn_num=turn_num,
+        )
+    if name == "enter_building":
+        bname = str(args.get("building_name") or args.get("target") or "").strip()
+        if not bname:
+            return {"entered": False, "error": "enter_building requires 'building_name'."}
+        nav = OverworldNavigator(macros=macros, library=library, memory=memory)
+        return nav.enter_building(
+            building_name=bname,
+            max_steps=int(args.get("max_steps", 40)),
+            turn_num=turn_num,
+        )
+    if name == "interact_target":
+        if args.get("x") is None or args.get("y") is None:
+            return {"interacted": False, "error": "interact_target requires integer 'x' and 'y' coordinates."}
+        nav = OverworldNavigator(macros=macros, library=library, memory=memory)
+        return nav.interact_target(
+            x=int(args["x"]),
+            y=int(args["y"]),
+            max_steps=int(args.get("max_steps", 30)),
+            turn_num=turn_num,
+        )
     if name == "move_steps":
         raw_count = args.get("count", args.get("steps_requested", args.get("steps", 1)))
         return macros.move_steps(
@@ -798,6 +817,7 @@ def build_turn_prompt(
     tick: WatchdogTick,
     memory: MemoryStore,
     library: GameLibrary | None = None,
+    watchdog: ProgressWatchdog | None = None,
 ) -> str:
     """Build a compact, bounded per-turn user prompt from RAM + persistent memory."""
     pad = memory.get_scratchpad()
@@ -857,23 +877,7 @@ def build_turn_prompt(
         frontier = _find_nearest_frontier((px, py), visited, blocked, max_radius=30, avoid=frontier_avoid)
         if frontier is not None:
             lines.append(f"Suggested Unexplored Tile: navigate_to(x={frontier[0]}, y={frontier[1]})")
-        warps = state.map_events.get("warps") or []
-        if warps:
-            visited_maps = memory.get_visited_maps()
-            unvisited_w = [
-                f"({w['x']},{w['y']})->{w.get('dest_map_name', w.get('dest_map_id'))} (Map {w['dest_map_id']})"
-                for w in warps
-                if int(w["dest_map_id"]) not in visited_maps
-            ]
-            visited_w = [
-                f"({w['x']},{w['y']})->{w.get('dest_map_name', w.get('dest_map_id'))} (Map {w['dest_map_id']})"
-                for w in warps
-                if int(w["dest_map_id"]) in visited_maps
-            ]
-            if unvisited_w:
-                lines.append(f"Unvisited Warps (PRIORITY enter_warp): {', '.join(unvisited_w[:4])}")
-            if visited_w:
-                lines.append(f"Already-Visited Warps: {', '.join(visited_w[:4])}")
+        lines.extend(format_typed_exits(state, library, memory))
 
     lines.extend([
         "",
@@ -945,6 +949,9 @@ def build_turn_prompt(
                     goal_coord_mismatch = True
                     break
 
+    nav_alert = watchdog.get_nav_blacklist_alert(turn) if watchdog is not None else None
+    if nav_alert:
+        lines.extend(["", nav_alert])
     if tick.stuck_alert:
         lines.extend(["", tick.stuck_alert])
     elif goal_coord_mismatch:
@@ -980,31 +987,39 @@ def build_turn_prompt(
         ])
     elif tick.turns_since_progress >= 3 and state.game_loaded and cur_map is not None:
         visited_maps = memory.get_visited_maps()
+        open_borders = library.get_open_borders(int(cur_map)) if library is not None else []
+        unvisited_borders = [b for b in open_borders if int(b["target_map_id"]) not in visited_maps]
         warps = state.map_events.get("warps") or []
         unvisited_warps = [w for w in warps if int(w["dest_map_id"]) not in visited_maps]
-        if unvisited_warps:
-            w0 = unvisited_warps[0]
+        if int(cur_map) == 342 and int(state.overworld.get("y", 860)) > 856:
             lines.extend([
                 "",
-                f"[HINT: You are losing score to loop penalties on this map. Call enter_warp(x={w0['x']}, y={w0['y']}) to explore unvisited {w0.get('dest_map_name', w0['dest_map_id'])}!]",
+                "[HINT: You are in the southern entrance corridor of Route 201 (trees block East/West until y<=855). Push NORTH (Up) first until y<=855, then call go_to_connected_map(target_map_name=\"Sandgem Town\")!]",
+            ])
+        elif unvisited_borders:
+            from map_tiers import map_tier
+            b0 = max(unvisited_borders, key=lambda b: map_tier(int(b["target_map_id"])))
+            lines.extend([
+                "",
+                f"[HINT: You are losing score to loop penalties. Call go_to_connected_map(target_map_name=\"{b0['target_map_name']}\") to cross the {b0.get('compass', '')} Open Road Exit!]",
+            ])
+        elif unvisited_warps:
+            w0 = unvisited_warps[0]
+            bname = w0.get("dest_map_name") or f"Map {w0['dest_map_id']}"
+            lines.extend([
+                "",
+                f"[HINT: You are losing score to loop penalties on this map. Call enter_building(building_name=\"{bname}\") to explore unvisited {bname}!]",
             ])
         elif int(cur_map) == 411:
             lines.extend([
                 "",
-                "[HINT: All houses in Twinleaf Town are already visited. Do NOT re-enter house doors — head NORTH (Up) toward the top exit around (111,864)..(113,864) to reach Route 201!]",
+                "[HINT: All houses in Twinleaf Town are already visited. Do NOT re-enter house doors — call go_to_connected_map(target_map_name=\"Route 201\") to head NORTH!]",
             ])
         elif int(cur_map) == 342:
-            py_cur = int(state.overworld.get("y", 860))
-            if py_cur > 856:
-                lines.extend([
-                    "",
-                    "[HINT: You are in the southern entrance corridor of Route 201 (trees block East/West until y<=855). Push NORTH (Up) first with explore_direction('Up', max_steps=16) until y<=855, then head EAST (Right) to Sandgem Town!]",
-                ])
-            else:
-                lines.extend([
-                    "",
-                    "[HINT: You are on Route 201 (Map 342). Call explore_direction('Right', max_steps=20) to push EAST toward Sandgem Town, or explore_direction('Left', max_steps=20) toward Lake Verity.]",
-                ])
+            lines.extend([
+                "",
+                "[HINT: You are on Route 201 (Map 342). Call go_to_connected_map(target_map_name=\"Sandgem Town\") to head EAST!]",
+            ])
         elif warps and int(cur_map) in (412, 413, 414, 415, 416, 417):
             # Prefer exiting to Twinleaf Town (411) or downstairs (1F) rather than bouncing upstairs.
             exit_w = sorted(
@@ -1554,7 +1569,7 @@ def run_single_turn(
         sys_content = BASE_SYSTEM_PROMPT if use_screenshot else RAM_ONLY_SYSTEM_PROMPT
     else:
         sys_content = build_prompt_tool_system(AGENT_TOOLS)
-    user_prompt = build_turn_prompt(turn=turn, state=state, tick=tick, memory=memory, library=library)
+    user_prompt = build_turn_prompt(turn=turn, state=state, tick=tick, memory=memory, library=library, watchdog=watchdog)
     shot_b64 = _capture_screenshot_b64(mcp, screenshot_max_width) if (use_screenshot or vis_html_path) else None
 
     if vis_html_path:
@@ -1918,11 +1933,34 @@ def run_single_turn(
                         turn_num=turn,
                     )
                     if tname in (
+                        "go_to_connected_map", "enter_building", "interact_target",
                         "move_steps", "explore_direction", "navigate_to", "enter_warp",
                         "talk_npc", "press_sequence", "tap_screen", "wait_seconds",
                         "switch_pokemon", "battle_move", "battle_run",
                     ):
                         _attach_post_action_state(res, macros=macros, memory=memory)
+                if isinstance(res, dict) and tname in ("go_to_connected_map", "enter_building", "enter_warp", "navigate_to"):
+                    if tname == "go_to_connected_map":
+                        nav_ok = bool(res.get("arrived"))
+                        nav_key = str(targs.get("target_map_name") or "")
+                    elif tname == "enter_building":
+                        nav_ok = bool(res.get("entered"))
+                        nav_key = str(targs.get("building_name") or "")
+                    elif tname == "enter_warp":
+                        nav_ok = bool(res.get("warped"))
+                        nav_key = f"{targs.get('x')},{targs.get('y')}"
+                    else:
+                        nav_ok = bool(res.get("arrived"))
+                        nav_key = f"{targs.get('x')},{targs.get('y')}"
+                    bl_warn = watchdog.record_nav_outcome(
+                        tname,
+                        nav_key,
+                        nav_ok,
+                        turn,
+                        reason=str(res.get("reason") or ""),
+                    )
+                    if bl_warn:
+                        res["warning"] = bl_warn
                 if (
                     tname in ("move_steps", "explore_direction", "navigate_to")
                     and isinstance(res, dict)

@@ -42,7 +42,9 @@ TIER_POINTS = 300.0  # score per tier of the furthest map reached
 def _names() -> dict[int, str]:
     p = Path(__file__).resolve().parent.parent / "data" / "sinnoh_maps.json"
     try:
-        return {int(k): str(v) for k, v in json.loads(p.read_text(encoding="utf-8")).items()}
+        data = json.loads(p.read_text(encoding="utf-8"))
+        raw = data.get("maps", data) if isinstance(data, dict) else data
+        return {int(k): str(v) for k, v in raw.items()}
     except Exception:
         return {}
 

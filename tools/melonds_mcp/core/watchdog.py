@@ -75,6 +75,8 @@ class ProgressWatchdog:
         self._battles_cleared: int = 0
         self._blackout_reported: bool = False
         self._last_stall_reflect_turn: int = -100
+        self._nav_failure_counts: dict[tuple[str, str], int] = {}
+        self._nav_blacklist_until: dict[tuple[str, str], tuple[int, str]] = {}
 
     def on_rollback(self) -> None:
         """Reset transient battle/streak state after a savestate rollback so score doesn't inflate."""
@@ -92,6 +94,61 @@ class ProgressWatchdog:
         self.last_score = 0.0
         self.turns_since_progress = 0
         self._last_stall_reflect_turn = -100
+        self._nav_failure_counts.clear()
+        self._nav_blacklist_until.clear()
+
+    def record_nav_outcome(
+        self,
+        action_name: str,
+        target_key: str,
+        success: bool,
+        turn: int,
+        reason: str = "",
+    ) -> str | None:
+        """Track repeated navigation failures/repeat warps and blacklist on 2 consecutive hits."""
+        key = (str(action_name), str(target_key).strip().lower())
+        if success:
+            self._nav_failure_counts.pop(key, None)
+            self._nav_blacklist_until.pop(key, None)
+            return None
+        count = self._nav_failure_counts.get(key, 0) + 1
+        self._nav_failure_counts[key] = count
+        if count >= 2:
+            until_turn = int(turn) + 5
+            why = reason or "failed twice in a row"
+            self._nav_blacklist_until[key] = (until_turn, why)
+            return (
+                f"BLACKLISTED {action_name}({target_key}) for 5 turns: {why}. "
+                "Choose a different exit or Open Road Exit."
+            )
+        return None
+
+    def is_nav_blacklisted(self, action_name: str, target_key: str, turn: int) -> bool:
+        key = (str(action_name), str(target_key).strip().lower())
+        entry = self._nav_blacklist_until.get(key)
+        if entry is None:
+            return False
+        until_turn, _ = entry
+        if int(turn) >= until_turn:
+            self._nav_blacklist_until.pop(key, None)
+            self._nav_failure_counts.pop(key, None)
+            return False
+        return True
+
+    def get_nav_blacklist_alert(self, turn: int) -> str | None:
+        active: list[str] = []
+        expired: list[tuple[str, str]] = []
+        for key, (until_turn, why) in self._nav_blacklist_until.items():
+            if int(turn) >= until_turn:
+                expired.append(key)
+            else:
+                active.append(f"{key[0]}({key[1]}) [{why}]")
+        for key in expired:
+            self._nav_blacklist_until.pop(key, None)
+            self._nav_failure_counts.pop(key, None)
+        if not active:
+            return None
+        return "[BLACKLISTED NAVIGATION GOALS — DO NOT REPEAT: " + "; ".join(active) + "]"
 
     def current_loop_penalty(self) -> float:
         effective_streak = max(

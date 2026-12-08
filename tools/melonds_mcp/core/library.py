@@ -13,6 +13,7 @@ Provides fast local lookup and search across:
 from __future__ import annotations
 
 import json
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -47,8 +48,17 @@ class GameLibrary:
             v["name"].lower(): v for v in self.moves_by_id.values()
         }
 
-        raw_maps = json.loads((self.data_dir / "sinnoh_maps.json").read_text(encoding="utf-8"))
+        raw_maps_doc = json.loads((self.data_dir / "sinnoh_maps.json").read_text(encoding="utf-8"))
+        if isinstance(raw_maps_doc, dict) and "maps" in raw_maps_doc and isinstance(raw_maps_doc["maps"], dict):
+            raw_maps = raw_maps_doc["maps"]
+            raw_graph = raw_maps_doc.get("graph") or {}
+        else:
+            raw_maps = raw_maps_doc
+            raw_graph = {}
         self.maps_by_id: dict[int, str] = {int(k): str(v) for k, v in raw_maps.items()}
+        self.map_graph: dict[int, dict[str, Any]] = {
+            int(k): dict(v) for k, v in raw_graph.items() if isinstance(v, dict)
+        }
 
     def canonical_type(self, name: str) -> str | None:
         return self._type_canonical.get(name.strip().lower())
@@ -71,6 +81,81 @@ class GameLibrary:
 
     def get_map_name(self, map_id: int) -> str:
         return self.maps_by_id.get(map_id, f"Sinnoh Map #{map_id}")
+
+    def get_map_node(self, map_id: int) -> dict[str, Any] | None:
+        return self.map_graph.get(int(map_id))
+
+    def get_open_borders(self, map_id: int) -> list[dict[str, Any]]:
+        node = self.map_graph.get(int(map_id))
+        if not node:
+            return []
+        return [dict(b) for b in (node.get("open_borders") or [])]
+
+    def get_map_warps(self, map_id: int) -> list[dict[str, Any]]:
+        node = self.map_graph.get(int(map_id))
+        if not node:
+            return []
+        return [dict(w) for w in (node.get("warps") or [])]
+
+    def find_map_id_by_name(self, name: str) -> int | None:
+        q = name.strip().lower()
+        if not q:
+            return None
+        if q.isdigit():
+            mid = int(q)
+            return mid if mid in self.maps_by_id else None
+        for mid, mname in self.maps_by_id.items():
+            if mname.lower() == q:
+                return mid
+        for mid, mname in self.maps_by_id.items():
+            if q in mname.lower():
+                return mid
+        return None
+
+    def find_map_path(self, start_map_id: int, target_map_id: int) -> list[dict[str, Any]] | None:
+        """Find shortest map-level path via BFS over open_borders and warps."""
+        start = int(start_map_id)
+        goal = int(target_map_id)
+        if start == goal:
+            return []
+        queue: deque[tuple[int, list[dict[str, Any]]]] = deque([(start, [])])
+        visited: set[int] = {start}
+        while queue:
+            cur, path = queue.popleft()
+            for border in self.get_open_borders(cur):
+                nxt = int(border["target_map_id"])
+                if nxt in visited:
+                    continue
+                step = {
+                    "type": "open_border",
+                    "from_map_id": cur,
+                    "to_map_id": nxt,
+                    "to_map_name": border.get("target_map_name") or self.get_map_name(nxt),
+                    "direction": border.get("direction"),
+                    "compass": border.get("compass"),
+                }
+                new_path = [*path, step]
+                if nxt == goal:
+                    return new_path
+                visited.add(nxt)
+                queue.append((nxt, new_path))
+            for warp in self.get_map_warps(cur):
+                nxt = int(warp["target_map_id"])
+                if nxt in visited:
+                    continue
+                step = {
+                    "type": "warp",
+                    "from_map_id": cur,
+                    "to_map_id": nxt,
+                    "to_map_name": warp.get("target_map_name") or self.get_map_name(nxt),
+                    "kind": warp.get("kind", "door"),
+                }
+                new_path = [*path, step]
+                if nxt == goal:
+                    return new_path
+                visited.add(nxt)
+                queue.append((nxt, new_path))
+        return None
 
     def type_effectiveness(
         self,
