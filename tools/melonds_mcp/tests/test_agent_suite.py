@@ -3385,7 +3385,7 @@ def test_swarm_log_regression_fixes() -> None:
             mem.mark_blocked_tile(418, 5, 9)
 
             outcomes_fe = [worker.step(t)["outcome"] for t in range(1, 20)]
-            assert any("B" in s and "A" in s for s in fe_macros.seqs), "Expected B,B,A recovery on blocked streak"
+            assert any(s == ["B", "B"] for s in fe_macros.seqs), "Expected B,B recovery on blocked streak"
             assert (418, 5, 9) not in mem.get_blocked_tiles(418), "Adjacent blocked tiles should be cleared on recovery"
             assert any(o.startswith("overworld_rollback:") for o in outcomes_fe), f"Expected overworld_rollback, got {outcomes_fe}"
 

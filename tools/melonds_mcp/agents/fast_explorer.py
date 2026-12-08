@@ -684,7 +684,11 @@ class FastExplorerWorker:
                 self._overworld_blocked_streak = 0
                 return "load_state", rb
         if self._overworld_blocked_streak >= 6 and (self._overworld_blocked_streak % 6) == 0:
-            self.macros.press_sequence(["B", "B", "A"], hold_frames=4, delay_frames=6)
+            self.macros.press_sequence(["B", "B"], hold_frames=4, delay_frames=6)
+            if self._last_npc_talked is not None:
+                npc_map, npc_id, npc_turn = self._last_npc_talked
+                if (turn - npc_turn) <= 20:
+                    self._npc_cooldown_until[(npc_map, npc_id)] = turn + 600
             if hasattr(self.memory, "unmark_blocked_tile"):
                 for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
                     self.memory.unmark_blocked_tile(map_id, px + dx, py + dy)

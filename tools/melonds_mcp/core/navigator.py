@@ -424,13 +424,23 @@ class OverworldNavigator:
             max_steps=max_steps,
             turn_num=turn_num,
         )
+        warped = bool(res.get("warped"))
+        to_map_id = res.get("to_map")
+        to_map_name = res.get("to_map_name")
+        if not warped and res.get("reason") == "ui_changed:cutscene_or_locked":
+            after = self.macros.ram.read_state()
+            after_map = after.overworld.get("map_id") if after.game_loaded else None
+            if after.game_loaded and after_map is not None and int(after_map) != cur_map:
+                warped = True
+                to_map_id = int(after_map)
+                to_map_name = after.overworld.get("map_name")
         return {
-            "entered": bool(res.get("warped")),
+            "entered": warped,
             "building_name": target_warp.get("dest_map_name"),
             "from_map_id": cur_map,
-            "to_map_id": res.get("to_map"),
-            "to_map_name": res.get("to_map_name"),
-            "reason": "entered" if res.get("warped") else res.get("reason", "warp_failed"),
+            "to_map_id": to_map_id,
+            "to_map_name": to_map_name,
+            "reason": "entered" if warped else res.get("reason", "warp_failed"),
         }
 
     def interact_target(
