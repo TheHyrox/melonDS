@@ -2342,6 +2342,7 @@ def test_phase1_map_graph_and_open_border_navigation() -> None:
         lib = GameLibrary(memory_store=mem)
 
         # 1. Verify sinnoh_maps.json graph & map_tiers separation and early-game corridor connectivity
+        assert len(lib.map_graph) >= 480, f"Expected full ROM map graph, got {len(lib.map_graph)} nodes"
         assert map_tier(418) > map_tier(342) > map_tier(411)
         corridor = [411, 342, 418, 343, 3, 344, 258, 45]
         for a, b in zip(corridor, corridor[1:]):
@@ -2349,6 +2350,7 @@ def test_phase1_map_graph_and_open_border_navigation() -> None:
             p_rev = lib.find_map_path(b, a)
             assert p_fwd is not None and len(p_fwd) == 1, f"Missing edge {a} -> {b}: {p_fwd}"
             assert p_rev is not None and len(p_rev) == 1, f"Missing edge {b} -> {a}: {p_rev}"
+        assert lib.find_map_path(411, 172) is not None, "Expected Twinleaf Town -> Pokémon League path"
 
         sg_borders = lib.get_open_borders(418)
         sg_warps = lib.get_map_warps(418)
@@ -2399,7 +2401,7 @@ def test_phase1_map_graph_and_open_border_navigation() -> None:
                                 dest_id, _ = sandgem_doors[(nx, ny)]
                                 self.entered_doors.append(dest_id)
                                 self.write_u16(base + prof.map_id_offset, dest_id)
-                            elif cur_map == 418 and 170 <= nx <= 180 and ny <= 831:
+                            elif cur_map == 418 and 184 <= nx <= 189 and ny <= 831:
                                 self.write_u16(base + prof.map_id_offset, 343)
                             elif cur_map == 342 and nx >= 160 and 842 <= ny <= 854:
                                 self.write_u16(base + prof.map_id_offset, 418)
