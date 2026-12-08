@@ -120,7 +120,7 @@ class GameProfile:
     party_data_offset: int = 0x02AC
     money_offset: int = 0x028C
     badges_offset: int = 0x0296
-    event_flags_offset: int = 0x11F8
+    event_flags_offset: int = 0x11F0
     event_flags_len: int = 356
     event_flags_raw_offset: int = 0x11F0
     map_events_offset: int = 0x23CA0
