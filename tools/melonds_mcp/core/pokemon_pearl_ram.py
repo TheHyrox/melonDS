@@ -320,6 +320,7 @@ class PearlGameState:
     bag: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     pokedex: dict[str, Any] = field(default_factory=dict)
     terrain: dict[str, list[list[int]]] = field(default_factory=dict)
+    pc_box_has_space: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -976,6 +977,9 @@ class PokemonPearlRAMReader:
                 batch_specs.append((base + p.dialogue_active_offset, 1, "arm9"))
             if p.menu_active_offset is not None:
                 batch_specs.append((base + p.menu_active_offset, 1, "arm9"))
+            bms_offset = getattr(p, "battle_menu_state_offset", None)
+            if bms_offset is not None:
+                batch_specs.append((base + bms_offset, 1, "arm9"))
             ov_addr = getattr(p, "overworld_overlay_addr", None)
             ov_sig = getattr(p, "overworld_overlay_sig", None)
             if ov_addr is not None and ov_sig is not None:
@@ -1045,6 +1049,10 @@ class PokemonPearlRAMReader:
             if p.menu_active_offset is not None:
                 menu_active = chunks[extra_idx][0] == 1
                 extra_idx += 1
+            battle_menu_state_raw: int | None = None
+            if getattr(p, "battle_menu_state_offset", None) is not None:
+                battle_menu_state_raw = chunks[extra_idx][0]
+                extra_idx += 1
             overworld_overlay_active = False
             if ov_addr is not None and ov_sig is not None:
                 overworld_overlay_active = struct.unpack("<I", chunks[extra_idx])[0] == ov_sig
@@ -1089,6 +1097,15 @@ class PokemonPearlRAMReader:
             battle_info: dict[str, Any] = {"active": in_battle}
             if in_battle:
                 battle_info["options"] = p.battle_menu_coords
+                if battle_menu_state_raw is not None:
+                    battle_info["menu_state_raw"] = battle_menu_state_raw
+                    battle_info["menu_state"] = {
+                        0: "main",
+                        1: "fight",
+                        2: "bag",
+                        3: "party",
+                        4: "dialogue",
+                    }.get(battle_menu_state_raw, f"unknown_{battle_menu_state_raw}")
                 if in_battle_raw == 1:
                     battle_info["is_wild"] = True
                     battle_info["battle_type"] = "wild"

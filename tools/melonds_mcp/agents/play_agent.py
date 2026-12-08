@@ -27,7 +27,16 @@ for _p in (_MCP_ROOT, _MCP_ROOT / "core", _MCP_ROOT / "ui", Path(__file__).resol
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 from action_macros import ActionMacros
-from battle_controller import battle_switch, battle_use_item, decide_move_learn, throw_pokeball
+from battle_controller import (
+    battle_move,
+    battle_run,
+    battle_switch,
+    battle_use_item,
+    can_capture_pokemon,
+    decide_move_learn,
+    filter_battle_tools,
+    throw_pokeball,
+)
 from battle_engine import BattleAnalyzer
 from game_profiles import detect_profile_from_ram, get_profile
 from intro_controller import choose_starter, type_name
@@ -586,75 +595,9 @@ def dispatch_agent_tool(
     if name == "choose_starter":
         return choose_starter(macros, str(args.get("starter", "Chimchar")))
     if name == "battle_move":
-        slot = max(1, min(4, int(args.get("slot", 1))))
-        bmoves = (state.battle or {}).get("moves") or []
-        default_coords = ((68, 66), (188, 66), (68, 128), (188, 128))
-        tx, ty = default_coords[slot - 1]
-        for mv in bmoves:
-            if int(mv.get("slot", 0)) == slot:
-                tx = int(mv.get("touch_x", tx))
-                ty = int(mv.get("touch_y", ty))
-                break
-        opp_before = (state.battle or {}).get("opponent") if state.battle else None
-        prev_opp_hp = int(opp_before["hp"]) if (opp_before and "hp" in opp_before) else None
-        party_before = getattr(state, "party", None) or []
-        prev_own_hp = int(party_before[0]["hp"]) if (party_before and "hp" in party_before[0]) else None
-        fight_xy = ((state.battle or {}).get("options") or {}).get("FIGHT") or {"x": 128, "y": 96}
-        macros.press_sequence(["B", "B", "A", "A"], hold_frames=4, delay_frames=6)
-        macros._sleep_frames(15)
-        macros.tap_screen(int(fight_xy.get("x", 128)), int(fight_xy.get("y", 96)), hold_frames=6)
-        macros._sleep_frames(28)
-        macros.tap_screen(tx, ty, hold_frames=6)
-        macros._sleep_frames(20)
-        macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=10)
-        # Wait for the full turn (attack animation, HP drain, enemy counterattack, text boxes) to settle.
-        after = macros.ram.read_state()
-        battle_messages: list[str] = []
-        quiet_polls = 0
-        for _ in range(10):
-            dlg = str(getattr(after, "dialogue_text", "") or "").strip()
-            if dlg and (not battle_messages or battle_messages[-1] != dlg[:100]):
-                battle_messages.append(dlg[:100])
-            opp_after = (after.battle or {}).get("opponent") if after.battle else None
-            cur_opp_hp = int(opp_after["hp"]) if (opp_after and "hp" in opp_after) else None
-            party_after = getattr(after, "party", None) or []
-            cur_own_hp = int(party_after[0]["hp"]) if (party_after and "hp" in party_after[0]) else None
-            if after.ui_state != "battle" or cur_opp_hp == 0:
-                break
-            hp_changed = (cur_opp_hp != prev_opp_hp) or (cur_own_hp != prev_own_hp)
-            if hp_changed and not dlg:
-                quiet_polls += 1
-                if quiet_polls >= 2:
-                    break
-            else:
-                quiet_polls = 0
-            macros._sleep_frames(25)
-            if dlg or after.ui_state == "dialogue":
-                macros.press_sequence(["A"], hold_frames=4, delay_frames=8)
-            after = macros.ram.read_state()
-        opp_after = (after.battle or {}).get("opponent") if after.battle else None
-        cur_opp_hp = int(opp_after["hp"]) if (opp_after and "hp" in opp_after) else None
-        party_after = getattr(after, "party", None) or []
-        cur_own_hp = int(party_after[0]["hp"]) if (party_after and "hp" in party_after[0]) else None
-        return {
-            "used_move_slot": slot,
-            "ui_state": after.ui_state,
-            "can_move": after.can_move,
-            "opp_hp": cur_opp_hp,
-            "damage_dealt": (prev_opp_hp - cur_opp_hp) if (prev_opp_hp is not None and cur_opp_hp is not None) else None,
-            "own_hp": cur_own_hp,
-            "own_hp_lost": (prev_own_hp - cur_own_hp) if (prev_own_hp is not None and cur_own_hp is not None) else None,
-            "battle_messages": battle_messages[-4:],
-        }
+        return battle_move(macros, macros.ram, int(args.get("slot", 1)), state=state)
     if name == "battle_run":
-        run_xy = ((state.battle or {}).get("options") or {}).get("RUN") or {"x": 210, "y": 160}
-        macros.press_sequence(["B", "B"], hold_frames=4, delay_frames=6)
-        macros._sleep_frames(12)
-        macros.tap_screen(int(run_xy.get("x", 210)), int(run_xy.get("y", 160)), hold_frames=6)
-        macros._sleep_frames(20)
-        macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
-        after = macros.ram.read_state()
-        return {"attempted_run": True, "ui_state": after.ui_state}
+        return battle_run(macros, macros.ram, state=state)
     raise ValueError(f"Unknown agent tool: {name}")
 
 
@@ -840,7 +783,7 @@ def build_turn_prompt(
         battle_block = BattleAnalyzer(library).format_prompt_block(BattleAnalyzer(library).analyze_battle(state))
         if battle_block:
             lines.extend(["", battle_block])
-        if state.battle.get("is_wild") is not False and state.battle.get("opponent"):
+        if can_capture_pokemon(state)[0]:
             catch_block = TeamArchitect(library).format_catch_prompt_block(state, turn_num=turn)
             if catch_block:
                 lines.extend(["", catch_block])
@@ -952,6 +895,9 @@ def build_turn_prompt(
     nav_alert = watchdog.get_nav_blacklist_alert(turn) if watchdog is not None else None
     if nav_alert:
         lines.extend(["", nav_alert])
+    battle_alert = watchdog.get_battle_blacklist_alert(turn) if watchdog is not None else None
+    if battle_alert:
+        lines.extend(["", battle_alert])
     if tick.stuck_alert:
         lines.extend(["", tick.stuck_alert])
     elif goal_coord_mismatch:
@@ -1565,10 +1511,11 @@ def run_single_turn(
             use_screenshot=use_screenshot,
         )
 
+    available_tools = filter_battle_tools(AGENT_TOOLS, state, watchdog=watchdog, turn=turn)
     if native_tools:
         sys_content = BASE_SYSTEM_PROMPT if use_screenshot else RAM_ONLY_SYSTEM_PROMPT
     else:
-        sys_content = build_prompt_tool_system(AGENT_TOOLS)
+        sys_content = build_prompt_tool_system(available_tools)
     user_prompt = build_turn_prompt(turn=turn, state=state, tick=tick, memory=memory, library=library, watchdog=watchdog)
     shot_b64 = _capture_screenshot_b64(mcp, screenshot_max_width) if (use_screenshot or vis_html_path) else None
 
@@ -1596,7 +1543,7 @@ def run_single_turn(
         user_msg,
     ]
 
-    ollama_tools = mcp_tools_to_ollama(AGENT_TOOLS) if native_tools else None
+    ollama_tools = mcp_tools_to_ollama(available_tools) if native_tools else None
     used_branching = False
     if (
         branch_n > 1
@@ -1937,8 +1884,32 @@ def run_single_turn(
                         "move_steps", "explore_direction", "navigate_to", "enter_warp",
                         "talk_npc", "press_sequence", "tap_screen", "wait_seconds",
                         "switch_pokemon", "battle_move", "battle_run",
+                        "battle_use_item", "throw_pokeball", "decide_move_learn",
                     ):
                         _attach_post_action_state(res, macros=macros, memory=memory)
+                if isinstance(res, dict) and tname in (
+                    "throw_pokeball", "battle_use_item", "battle_move", "battle_run", "switch_pokemon"
+                ):
+                    err_code = res.get("error_code")
+                    if tname == "throw_pokeball":
+                        battle_ok = bool(res.get("threw")) and err_code is None
+                    elif tname == "battle_use_item":
+                        battle_ok = bool(res.get("used")) and err_code is None
+                    elif tname == "battle_move":
+                        battle_ok = res.get("used") is not False and err_code is None
+                    elif tname == "battle_run":
+                        battle_ok = bool(res.get("attempted_run")) and err_code is None
+                    else:
+                        battle_ok = bool(res.get("switched")) and err_code is None
+                    bl_warn = watchdog.record_battle_outcome(
+                        tname,
+                        battle_ok,
+                        turn,
+                        error_code=err_code,
+                        reason=str(res.get("reason") or ""),
+                    )
+                    if bl_warn:
+                        res["warning"] = bl_warn
                 if isinstance(res, dict) and tname in ("go_to_connected_map", "enter_building", "enter_warp", "navigate_to"):
                     if tname == "go_to_connected_map":
                         nav_ok = bool(res.get("arrived"))

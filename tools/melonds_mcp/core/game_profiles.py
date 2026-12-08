@@ -129,6 +129,7 @@ class GameProfile:
     task_lock_offset: int = 0x2949C
     dialogue_active_offset: int | None = None
     menu_active_offset: int | None = None
+    battle_menu_state_offset: int | None = None
     in_battle_offset: int = 0x29C68
     overworld_overlay_addr: int | None = 0x021D74E0
     overworld_overlay_sig: int | None = 0x1C04B510
@@ -183,6 +184,7 @@ class GameProfile:
             "task_lock_offset",
             "dialogue_active_offset",
             "menu_active_offset",
+            "battle_menu_state_offset",
             "in_battle_offset",
             "overworld_overlay_addr",
             "overworld_overlay_sig",

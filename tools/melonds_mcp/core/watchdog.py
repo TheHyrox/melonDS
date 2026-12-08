@@ -77,6 +77,8 @@ class ProgressWatchdog:
         self._last_stall_reflect_turn: int = -100
         self._nav_failure_counts: dict[tuple[str, str], int] = {}
         self._nav_blacklist_until: dict[tuple[str, str], tuple[int, str]] = {}
+        self._battle_failure_counts: dict[str, int] = {}
+        self._battle_blacklist: dict[str, tuple[int, str, str]] = {}
 
     def on_rollback(self) -> None:
         """Reset transient battle/streak state after a savestate rollback so score doesn't inflate."""
@@ -96,6 +98,8 @@ class ProgressWatchdog:
         self._last_stall_reflect_turn = -100
         self._nav_failure_counts.clear()
         self._nav_blacklist_until.clear()
+        self._battle_failure_counts.clear()
+        self._battle_blacklist.clear()
 
     def record_nav_outcome(
         self,
@@ -149,6 +153,70 @@ class ProgressWatchdog:
         if not active:
             return None
         return "[BLACKLISTED NAVIGATION GOALS — DO NOT REPEAT: " + "; ".join(active) + "]"
+
+    def clear_battle_blacklist(self) -> None:
+        """Clear per-battle failure counts and blacklists once battle ends."""
+        self._battle_failure_counts.clear()
+        self._battle_blacklist.clear()
+
+    def record_battle_outcome(
+        self,
+        action_name: str,
+        success: bool,
+        turn: int,
+        error_code: str | None = None,
+        reason: str = "",
+        *,
+        max_failures: int = 2,
+    ) -> str | None:
+        """Track battle action failures and blacklist illegal or desynced actions."""
+        key = str(action_name).strip()
+        if success:
+            self._battle_failure_counts.pop(key, None)
+            self._battle_blacklist.pop(key, None)
+            return None
+
+        code = str(error_code or "BATTLE_ERROR").strip()
+        why = reason or code
+        if code in ("NO_POKEBALLS", "TRAINER_BATTLE", "BOX_FULL", "NO_PP"):
+            until_turn = int(turn) + 20
+            self._battle_blacklist[key] = (until_turn, code, why)
+            return f"BLACKLISTED {key} for this battle ({code}): {why}. Choose a different battle action."
+
+        count = self._battle_failure_counts.get(key, 0) + 1
+        self._battle_failure_counts[key] = count
+        if code == "MENU_DESYNC" or count >= max(1, int(max_failures)):
+            until_turn = int(turn) + 2
+            self._battle_blacklist[key] = (until_turn, code, why)
+            return f"BLACKLISTED {key} for this turn ({code}): {why}. Choose a different battle action."
+        return None
+
+    def is_battle_action_blacklisted(self, action_name: str, turn: int) -> bool:
+        key = str(action_name).strip()
+        entry = self._battle_blacklist.get(key)
+        if entry is None:
+            return False
+        until_turn, _, _ = entry
+        if int(turn) >= until_turn:
+            self._battle_blacklist.pop(key, None)
+            self._battle_failure_counts.pop(key, None)
+            return False
+        return True
+
+    def get_battle_blacklist_alert(self, turn: int) -> str | None:
+        active: list[str] = []
+        expired: list[str] = []
+        for key, (until_turn, code, why) in self._battle_blacklist.items():
+            if int(turn) >= until_turn:
+                expired.append(key)
+            else:
+                active.append(f"{key} [{code}: {why}]")
+        for key in expired:
+            self._battle_blacklist.pop(key, None)
+            self._battle_failure_counts.pop(key, None)
+        if not active:
+            return None
+        return "[BLACKLISTED BATTLE ACTIONS — DO NOT REPEAT: " + "; ".join(active) + "]"
 
     def current_loop_penalty(self) -> float:
         effective_streak = max(
@@ -397,6 +465,8 @@ class ProgressWatchdog:
         else:
             self.same_pos_streak = 0
             self.oscillation_streak = 0
+        if not in_battle:
+            self.clear_battle_blacklist()
 
         loop_penalty = self.current_loop_penalty()
         score = self.compute_progress_score(state)

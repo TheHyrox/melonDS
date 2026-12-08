@@ -718,11 +718,61 @@ class ActionMacros:
         self._sleep_frames(hold + 4)
         return {"tapped": {"x": tx, "y": ty}, "hold_frames": hold}
 
+    def poll_state(
+        self,
+        predicate: Any,
+        *,
+        max_polls: int = 12,
+        step_frames: int = 6,
+    ) -> tuple[bool, Any]:
+        """Poll RAM state until `predicate(state)` is truthy or `max_polls` is reached."""
+        last_state = self.ram.read_state()
+        for _ in range(max(1, int(max_polls))):
+            if predicate(last_state):
+                return True, last_state
+            self._sleep_frames(step_frames)
+            last_state = self.ram.read_state()
+        return bool(predicate(last_state)), last_state
+
+    def clear_dialogue_text(
+        self,
+        *,
+        max_presses: int = 10,
+        step_frames: int = 6,
+        cancel_prompts: bool = False,
+    ) -> tuple[list[str], Any]:
+        """Advance/clear active dialogue boxes in RAM, recording unique messages."""
+        messages: list[str] = []
+        state = self.ram.read_state()
+        for _ in range(max(1, int(max_presses))):
+            if not getattr(state, "game_loaded", False):
+                break
+            dlg = str(getattr(state, "dialogue_text", "") or "").strip()
+            if not dlg and getattr(state, "ui_state", "") != "dialogue":
+                break
+            if dlg:
+                snippet = dlg[:140]
+                if not messages or messages[-1] != snippet:
+                    messages.append(snippet)
+            dlg_lower = dlg.lower()
+            btn = "A"
+            if cancel_prompts and any(
+                cue in dlg_lower for cue in ("nickname", "give a nickname", "yes", "no")
+            ):
+                btn = "B"
+            self._step_or_inject([btn], hold_frames=4, wait_frames=step_frames)
+            state = self.ram.read_state()
+        return messages, state
+
     def switch_pokemon(self, slot: int) -> dict[str, Any]:
-        """Switch to party slot (2..6) during a battle via touchscreen menu."""
+        """Switch to party slot (2..6) during a battle via touchscreen menu with RAM verification."""
         s = int(slot)
         if not (2 <= s <= 6):
-            return {"switched": False, "reason": f"invalid_slot:{slot} (must be 2..6)"}
+            return {
+                "switched": False,
+                "error_code": "INVALID_SLOT",
+                "reason": f"invalid_slot:{slot} (must be 2..6)",
+            }
 
         profile = getattr(self.ram, "profile", None)
         menu_coords = getattr(profile, "battle_menu_coords", None) or {}
@@ -737,16 +787,82 @@ class ActionMacros:
         )
         sx, sy = party_coords[s - 1]
 
+        state = self.ram.read_state()
+        if not getattr(state, "game_loaded", False):
+            self.tap_screen(int(poke_btn["x"]), int(poke_btn["y"]), hold_frames=6)
+            self._sleep_frames(20)
+            self.tap_screen(int(sx), int(sy), hold_frames=6)
+            self._sleep_frames(15)
+            self.press_sequence(["A", "A"], hold_frames=6, delay_frames=10)
+            return {
+                "switched": True,
+                "slot": s,
+                "tapped_menu": poke_btn,
+                "tapped_slot": {"x": int(sx), "y": int(sy)},
+            }
+
+        battle = getattr(state, "battle", None) or {}
+        if not battle.get("active"):
+            return {
+                "switched": False,
+                "error_code": "NOT_IN_BATTLE",
+                "reason": f"not_in_battle:{getattr(state, 'ui_state', 'unknown')}",
+            }
+
+        msgs, state = self.clear_dialogue_text(max_presses=4, step_frames=4)
         self.tap_screen(int(poke_btn["x"]), int(poke_btn["y"]), hold_frames=6)
-        self._sleep_frames(20)
+        if (getattr(state, "battle", None) or {}).get("menu_state") is not None:
+            self.poll_state(
+                lambda st: not (getattr(st, "battle", None) or {}).get("active")
+                or (getattr(st, "battle", None) or {}).get("menu_state") == "party",
+                max_polls=6,
+                step_frames=4,
+            )
+        else:
+            self._sleep_frames(8)
+
         self.tap_screen(int(sx), int(sy), hold_frames=6)
-        self._sleep_frames(15)
-        self.press_sequence(["A", "A"], hold_frames=6, delay_frames=10)
+        self._sleep_frames(6)
+        self.press_sequence(["A"], hold_frames=6, delay_frames=6)
+
+        def _switch_done(st: Any) -> bool:
+            if not getattr(st, "game_loaded", False):
+                return True
+            b = getattr(st, "battle", None) or {}
+            if not b.get("active"):
+                return True
+            return int(b.get("active_party_slot", -1)) == s
+
+        ok, after = self.poll_state(_switch_done, max_polls=8, step_frames=6)
+        if not ok:
+            more_msgs, after = self.clear_dialogue_text(max_presses=4, step_frames=4)
+            msgs.extend(more_msgs)
+            ok = _switch_done(after)
+
+        after_battle = getattr(after, "battle", None) or {}
+        if (
+            not ok
+            and getattr(after, "game_loaded", False)
+            and after_battle.get("active")
+            and int(after_battle.get("active_party_slot", -1)) != s
+        ):
+            self.press_sequence(["B", "B"], hold_frames=4, delay_frames=4)
+            return {
+                "switched": False,
+                "slot": s,
+                "error_code": "MENU_DESYNC",
+                "reason": "switch_not_confirmed_in_ram",
+                "ui_state": after.ui_state,
+                "battle_messages": msgs[-4:],
+            }
+
         return {
             "switched": True,
             "slot": s,
             "tapped_menu": poke_btn,
             "tapped_slot": {"x": int(sx), "y": int(sy)},
+            "ui_state": after.ui_state,
+            "battle_messages": msgs[-4:],
         }
 
     def wait_seconds(self, seconds: float) -> dict[str, Any]:
