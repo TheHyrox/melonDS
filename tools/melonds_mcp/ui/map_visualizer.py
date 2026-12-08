@@ -75,15 +75,15 @@ def render_map_html(
             ledge_tiles[(int(entry[0]), int(entry[1]))] = "_"
 
     # Align tile grid to Gen 4's DS top-screen 3D camera:
-    # player tile (px, py) is centered horizontally at x=128 (120..136) and vertically at y=70..85.5.
+    # player tile (px, py) is centered horizontally at x=128 (120..136) and vertically at y=85.5..101.0.
     svg_cells: list[str] = []
     if state.game_loaded:
-        for dy in range(-5, 9):
+        for dy in range(-6, 8):
             for dx in range(-8, 9):
                 tx = px + dx
                 ty = py + dy
                 pos = (tx, ty)
-                sx, sy = 120 + dx * 16, 70 + dy * 15.5
+                sx, sy = 120 + dx * 16, 85.5 + dy * 15.5
                 fill = "none"
                 stroke = "rgba(255,255,255,0.14)"
                 label = ""
