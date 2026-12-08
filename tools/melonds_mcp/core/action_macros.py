@@ -416,6 +416,7 @@ class ActionMacros:
         max_steps: int = 30,
         run: bool = False,
         turn_num: int = 0,
+        extra_blocked_edges: set[tuple[int, int, str]] | None = None,
     ) -> dict[str, Any]:
         """Navigate to (target_x, target_y) on the current map using A* and RAM feedback."""
         max_steps = max(1, min(60, int(max_steps)))
@@ -489,6 +490,8 @@ class ActionMacros:
                 if hasattr(self.memory, "get_blocked_edges")
                 else set()
             )
+            if extra_blocked_edges:
+                blocked_edges |= extra_blocked_edges
             for ledge in (terrain.get("ledge_tiles") or []):
                 if len(ledge) >= 3:
                     lx, ly, jdir = int(ledge[0]), int(ledge[1]), str(ledge[2])
@@ -563,7 +566,7 @@ class ActionMacros:
         self,
         start_map: int,
         direction: str | None = None,
-        polls: int = 8,
+        polls: int = 16,
     ) -> dict[str, Any] | None:
         """Poll briefly across a warp screen-fade (cutscene_or_locked) to confirm map change."""
         for i in range(max(1, polls)):

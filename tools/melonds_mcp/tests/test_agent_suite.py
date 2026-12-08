@@ -3425,6 +3425,98 @@ def test_swarm_log_regression_fixes() -> None:
     print("[PASS] Swarm & VLM log regression fixes (tool filter, battle fallback, blocked/NPC recovery)")
 
 
+def test_border_pingpong_and_door_fade_fixes() -> None:
+    import tempfile
+    from action_macros import ActionMacros, astar_path
+    from library import GameLibrary
+    from memory_store import MemoryStore
+    from navigator import OverworldNavigator
+    from pokemon_pearl_ram import PearlGameState
+
+    lib = GameLibrary()
+    with tempfile.TemporaryDirectory() as tmp:
+        mem = MemoryStore(Path(tmp) / "mem.sqlite", worker_id="test")
+        try:
+            mock = FakeMCPClient()
+
+            # 1. _other_border_edges forbids stepping south from Route 202 (343) into Sandgem Town (418)
+            class _BorderRAM:
+                def __init__(self) -> None:
+                    self.x = 184
+                    self.y = 831
+                    self.map_id = 343
+
+                def read_state(self) -> PearlGameState:
+                    return PearlGameState(
+                        game_loaded=True,
+                        ui_state="overworld",
+                        can_move=True,
+                        overworld={"map_id": self.map_id, "map_name": "Route 202", "x": self.x, "y": self.y},
+                        map_events={"warps": [], "npcs": []},
+                    )
+
+            bram = _BorderRAM()
+            bmacros = ActionMacros(mock, bram, mem, frame_sleep=0.0)
+            nav = OverworldNavigator(bmacros, lib, mem)
+            avoid_edges = nav._other_border_edges(343, 3)
+            assert (184, 831, "Down") in avoid_edges
+            assert (170, 800, "Up") not in avoid_edges
+
+            # Even with (184, 830) blocked directly north, A* must NOT step south across (184, 831, "Down")
+            path = astar_path((184, 831), (174, 800), {(184, 830)}, blocked_edges=avoid_edges)
+            assert path is not None and path[0] != "Down", f"Path must not step south into 418: {path[:5] if path else None}"
+
+            # _safe_step also refuses to step across a non-target border
+            sres, _ = nav._safe_step("Down", set(), set(), turn_num=1, avoid_edges=avoid_edges)
+            assert sres["stopped_reason"] == "blocked"
+
+            # 2. _check_warp_transition / enter_building succeeds after 10 polls of cutscene_or_locked
+            class _DoorFadeRAM:
+                def __init__(self) -> None:
+                    self.stepping = False
+                    self.polls = 0
+
+                def read_state(self) -> PearlGameState:
+                    if not self.stepping:
+                        return PearlGameState(
+                            game_loaded=True,
+                            ui_state="overworld",
+                            can_move=True,
+                            overworld={"map_id": 418, "map_name": "Sandgem Town", "x": 175, "y": 845},
+                            map_events={"warps": [{"x": 175, "y": 845, "dest_map_id": 422, "dest_map_name": "Professor Rowan's Lab"}], "npcs": []},
+                        )
+                    self.polls += 1
+                    if self.polls <= 10:
+                        return PearlGameState(
+                            game_loaded=True,
+                            ui_state="cutscene_or_locked",
+                            can_move=False,
+                            overworld={"map_id": 418, "map_name": "Sandgem Town", "x": 175, "y": 845},
+                        )
+                    return PearlGameState(
+                        game_loaded=True,
+                        ui_state="overworld",
+                        can_move=True,
+                        overworld={"map_id": 422, "map_name": "Professor Rowan's Lab", "x": 7, "y": 15},
+                    )
+
+            dram = _DoorFadeRAM()
+            dmacros = ActionMacros(mock, dram, mem, frame_sleep=0.0)
+
+            def _fake_move_steps(*a: Any, **kw: Any) -> dict[str, Any]:
+                dram.stepping = True
+                return {"steps_completed": 0, "stopped_reason": "ui_changed:cutscene_or_locked"}
+
+            dmacros.move_steps = _fake_move_steps  # type: ignore[method-assign]
+            dnav = OverworldNavigator(dmacros, lib, mem)
+            res_enter = dnav.enter_building("Professor Rowan's Lab")
+            assert res_enter["entered"] is True and res_enter["to_map_id"] == 422, f"Expected entered=True, got {res_enter}"
+        finally:
+            mem.close()
+
+    print("[PASS] Border ping-pong prevention & 16-poll door-fade warp verification tests")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -3455,6 +3547,7 @@ def main() -> int:
     test_phase3_swarm_rewards_and_border_crossing()
     test_phase4_decomposition_and_unified_client()
     test_swarm_log_regression_fixes()
+    test_border_pingpong_and_door_fade_fixes()
     return 0
 
 

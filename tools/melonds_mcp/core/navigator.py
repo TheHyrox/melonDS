@@ -93,14 +93,33 @@ class OverworldNavigator:
         }
         return blocked, warps, npcs
 
+    def _other_border_edges(self, start_map: int, target_id: int) -> set[tuple[int, int, str]]:
+        """Return directed (x, y, direction) edges for all open borders on `start_map` except `target_id`."""
+        edges: set[tuple[int, int, str]] = set()
+        if self.library is None or not hasattr(self.library, "get_open_borders"):
+            return edges
+        for ob in self.library.get_open_borders(start_map) or []:
+            if int(ob.get("target_map_id", -1)) == target_id:
+                continue
+            bdir = str(ob.get("direction") or "")
+            if not bdir:
+                continue
+            x_lo, x_hi = int(ob["x_range"][0]), int(ob["x_range"][1])
+            y_lo, y_hi = int(ob["y_range"][0]), int(ob["y_range"][1])
+            for bx in range(min(x_lo, x_hi), max(x_lo, x_hi) + 1):
+                for by in range(min(y_lo, y_hi), max(y_lo, y_hi) + 1):
+                    edges.add((bx, by, bdir))
+        return edges
+
     def _safe_step(
         self,
         direction: str,
         avoid_warps: set[tuple[int, int]],
         npc_coords: set[tuple[int, int]],
         turn_num: int,
+        avoid_edges: set[tuple[int, int, str]] | None = None,
     ) -> tuple[dict[str, Any], Any]:
-        """Take 1 step in `direction`, refusing to step onto warp tiles or NPCs."""
+        """Take 1 step in `direction`, refusing to step onto warp tiles, NPCs, or non-target borders."""
         cur = self.macros.ram.read_state()
         if not cur.game_loaded or cur.ui_state != "overworld":
             return {"steps_completed": 0, "stopped_reason": f"ui_changed:{cur.ui_state}"}, cur
@@ -108,7 +127,7 @@ class OverworldNavigator:
         cy = int(cur.overworld.get("y", 0))
         dx, dy = VALID_DIRECTIONS[direction]
         nxt = (cx + dx, cy + dy)
-        if nxt in avoid_warps or nxt in npc_coords:
+        if nxt in avoid_warps or nxt in npc_coords or (avoid_edges and (cx, cy, direction) in avoid_edges):
             return {"steps_completed": 0, "stopped_reason": "blocked"}, cur
         res = self.macros.move_steps(direction, count=1, run=True, turn_num=turn_num)
         after = self.macros.ram.read_state()
@@ -129,6 +148,7 @@ class OverworldNavigator:
         target_name = str(border.get("target_map_name") or self.library.get_map_name(target_id))
 
         blocked, avoid_warps, npc_coords = self._blocked_and_warps(state, start_map, px, py)
+        avoid_border_edges = self._other_border_edges(start_map, target_id)
         x_lo, x_hi = int(border["x_range"][0]), int(border["x_range"][1])
         y_lo, y_hi = int(border["y_range"][0]), int(border["y_range"][1])
 
@@ -147,7 +167,16 @@ class OverworldNavigator:
             if steps_taken >= max_steps:
                 break
             nav_budget = min(max_steps - steps_taken, 35)
-            nav = self.macros.navigate_to(bx, by, max_steps=nav_budget, run=True, turn_num=turn_num)
+            if avoid_border_edges:
+                try:
+                    nav = self.macros.navigate_to(
+                        bx, by, max_steps=nav_budget, run=True, turn_num=turn_num,
+                        extra_blocked_edges=avoid_border_edges,
+                    )
+                except TypeError:
+                    nav = self.macros.navigate_to(bx, by, max_steps=nav_budget, run=True, turn_num=turn_num)
+            else:
+                nav = self.macros.navigate_to(bx, by, max_steps=nav_budget, run=True, turn_num=turn_num)
             steps_taken += int(nav.get("steps_taken", 0))
             cur = self.macros.ram.read_state()
             if not cur.game_loaded or cur.ui_state != "overworld":
@@ -199,7 +228,7 @@ class OverworldNavigator:
             else:
                 perp_dirs = ["Up", "Down"] if cy > mid_y else ["Down", "Up"]
 
-            res, after = self._safe_step(direction, avoid_warps, npc_coords, turn_num)
+            res, after = self._safe_step(direction, avoid_warps, npc_coords, turn_num, avoid_edges=avoid_border_edges)
             steps_taken += int(res.get("steps_completed", 0))
             if not after.game_loaded or after.ui_state != "overworld":
                 return {
@@ -230,7 +259,7 @@ class OverworldNavigator:
                     for _ in range(min(10, max_steps - steps_taken)):
                         if steps_taken >= max_steps:
                             break
-                        sres, safter = self._safe_step(sdir, avoid_warps, npc_coords, turn_num)
+                        sres, safter = self._safe_step(sdir, avoid_warps, npc_coords, turn_num, avoid_edges=avoid_border_edges)
                         steps_taken += int(sres.get("steps_completed", 0))
                         if not safter.game_loaded or safter.ui_state != "overworld":
                             return {
@@ -255,7 +284,7 @@ class OverworldNavigator:
                             }
                         if sres.get("stopped_reason") == "blocked":
                             break
-                        pres, pafter = self._safe_step(direction, avoid_warps, npc_coords, turn_num)
+                        pres, pafter = self._safe_step(direction, avoid_warps, npc_coords, turn_num, avoid_edges=avoid_border_edges)
                         steps_taken += int(pres.get("steps_completed", 0))
                         if not pafter.game_loaded or pafter.ui_state != "overworld":
                             return {
