@@ -23,6 +23,7 @@ for _p in (_MCP_ROOT, _MCP_ROOT / "core", _MCP_ROOT / "ui", Path(__file__).resol
         sys.path.insert(0, str(_p))
 
 from action_macros import ActionMacros  # noqa: E402
+from battle_engine import BattleAnalyzer  # noqa: E402
 from game_profiles import detect_profile_from_ram, get_profile  # noqa: E402
 from library import GameLibrary  # noqa: E402
 from llm_client import DirectEmulatorMCPAdapter, create_llm_client  # noqa: E402
@@ -186,15 +187,20 @@ def _record_tool_side_effects(
         else:
             nav_ok = bool(res.get("arrived"))
             nav_key = f"{targs.get('x')},{targs.get('y')}"
-        bl_warn = watchdog.record_nav_outcome(
-            tname,
-            nav_key,
-            nav_ok,
-            turn,
-            reason=str(res.get("reason") or ""),
+        reason_str = str(res.get("reason") or "")
+        transient_interruption = (not nav_ok) and reason_str.startswith(
+            ("not_in_overworld:", "cannot_navigate_in_state:", "ui_changed:")
         )
-        if bl_warn:
-            res["warning"] = bl_warn
+        if not transient_interruption:
+            bl_warn = watchdog.record_nav_outcome(
+                tname,
+                nav_key,
+                nav_ok,
+                turn,
+                reason=reason_str,
+            )
+            if bl_warn:
+                res["warning"] = bl_warn
 
     if (
         tname in ("move_steps", "explore_direction", "navigate_to")
@@ -382,6 +388,20 @@ def run_single_turn(
     if not parsed_calls:
         if state.ui_state in ("dialogue", "cutscene_or_locked", "title_or_intro"):
             parsed_calls = [{"name": "press_sequence", "arguments": {"buttons": ["A"]}}]
+        elif state.game_loaded and state.ui_state == "battle":
+            best_slot = 1
+            try:
+                rec = (BattleAnalyzer(library).analyze_battle(state) or {}).get("recommendation") or {}
+                if rec.get("best_move_slot") is not None:
+                    best_slot = int(rec["best_move_slot"])
+                else:
+                    bmoves = (state.battle or {}).get("moves") or []
+                    avail = next((m for m in bmoves if int(m.get("pp", 0)) > 0), None)
+                    if avail is not None and avail.get("slot") is not None:
+                        best_slot = int(avail["slot"])
+            except Exception:
+                best_slot = 1
+            parsed_calls = [{"name": "battle_move", "arguments": {"slot": best_slot}}]
         elif watchdog.same_pos_streak >= 2:
             fb = find_frontier_fallback(state, memory, max_radius=30)
             if fb is not None:

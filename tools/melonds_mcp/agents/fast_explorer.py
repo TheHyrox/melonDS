@@ -24,6 +24,7 @@ for _p in (_MCP_ROOT, _MCP_ROOT / "core", _MCP_ROOT / "ui", Path(__file__).resol
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 from action_macros import VALID_DIRECTIONS, ActionMacros
+from battle_controller import battle_move as ctrl_battle_move, battle_run as ctrl_battle_run
 from battle_engine import BattleAnalyzer
 from game_profiles import detect_profile_from_ram, get_profile
 from library import GameLibrary
@@ -195,6 +196,9 @@ class FastExplorerWorker:
         self._consec_rollbacks_no_progress: int = 0
         self._last_rollback_best_score: float = -1.0
         self._post_rollback_roam_turns: int = 0
+        self._overworld_blocked_streak: int = 0
+        self._last_overworld_pos: tuple[int, int, int] | None = None
+        self._last_npc_talked: tuple[int, int, int] | None = None
         self._heading: tuple[int, int] = VALID_DIRECTIONS[self._dir_order[0]]
         # Cycle detection: recent per-turn map ids, banned (from_map, to_map) transitions and the
         # frontier targets that triggered each crossing (so nav can steer clear of banned borders).
@@ -441,34 +445,18 @@ class FastExplorerWorker:
         )
         run_turn_threshold = 4 if low_hp else 10
 
-        # Only try RUN up to 3 times per battle; if it fails (trainer/story battle), commit to FIGHT.
-        if (self._battle_turns > run_turn_threshold and self._run_attempts < 3) or best_mv is None:
-            # Back out of any sub-screen (e.g. Party/Bag/Switch) before attempting RUN or FIGHT.
-            if (self._battle_turns % 4) == 1:
-                self.macros.tap_screen(236, 172, hold_frames=6)
-                self.macros._sleep_frames(15)
-                self.macros.press_sequence(["B", "B"], hold_frames=4, delay_frames=6)
-                self.macros._sleep_frames(15)
-
+        can_run = (state.battle or {}).get("is_wild") is not False
+        # Only try RUN up to 3 times per wild battle; if it fails (or in trainer battles), commit to FIGHT.
+        if best_mv is None or (can_run and self._battle_turns > run_turn_threshold and self._run_attempts < 3):
             if best_mv is None:
                 # Zero PP or no damaging moves: mash A to use Struggle or advance text.
                 self.macros.press_sequence(["A", "A", "A"], hold_frames=4, delay_frames=6)
                 return f"battle_struggle_or_advance(t={self._battle_turns})"
 
-            # Escape prolonged wild battles via RUN (210, 160), capped at 3 attempts per battle.
+            # Escape prolonged wild battles via RUN, capped at 3 attempts per battle.
             self._run_attempts += 1
-            self.macros.tap_screen(210, 160, hold_frames=6)
-            self.macros._sleep_frames(20)
-            self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+            ctrl_battle_run(self.macros, self.ram, state=state, max_attempts=1)
             return f"battle_run(t={self._battle_turns},attempt={self._run_attempts})"
-
-        if self._battle_stagnant_turns >= 2:
-            # Clear any dialogue box or sub-menu (Bag/Party/Move-target) before tapping FIGHT.
-            if self._battle_stagnant_turns >= 4 and self._battle_stagnant_turns % 2 == 1:
-                self.macros.tap_screen(236, 172, hold_frames=6)
-                self.macros._sleep_frames(12)
-            self.macros.press_sequence(["B", "B", "A", "A"], hold_frames=4, delay_frames=6)
-            self.macros._sleep_frames(15)
 
         if opp and float(best_mv.get("multiplier", 1.0)) != 1.0:
             key = (best_mv["type"], opp["species"])
@@ -480,13 +468,7 @@ class FastExplorerWorker:
                     source=f"worker:{self.memory.worker_id}",
                 )
 
-        # Tap FIGHT (128, 96), wait for move menu animation, tap best move slot, advance text
-        menu_wait = 30 if self._battle_stagnant_turns >= 3 else 25
-        self.macros.tap_screen(128, 96, hold_frames=6)
-        self.macros._sleep_frames(menu_wait)
-        self.macros.tap_screen(int(best_mv["touch_x"]), int(best_mv["touch_y"]), hold_frames=6)
-        self.macros._sleep_frames(15)
-        self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+        ctrl_battle_move(self.macros, self.ram, int(best_mv.get("slot") or 1), state=state, max_attempts=1)
         return f"battle_move:{best_mv['name']}({best_mv.get('effectiveness', '1x')})"
 
     def _try_talk_to_npc(
@@ -544,6 +526,7 @@ class FastExplorerWorker:
                 cnt = self._npc_no_progress_count.get((map_id, nid), 0) + 1
                 self._npc_no_progress_count[(map_id, nid)] = cnt
                 self._npc_cooldown_until[(map_id, nid)] = turn + min(600, 120 * (2 ** min(3, cnt - 1)))
+            self._last_npc_talked = (map_id, nid, turn)
             return True, f"talk_npc(#{nid}@{nx},{ny})"
         return False, ""
 
@@ -686,6 +669,25 @@ class FastExplorerWorker:
         self._last_overworld_map_id = map_id
         px = int(state.overworld["x"])
         py = int(state.overworld["y"])
+        cur_pos = (map_id, px, py)
+        if self._last_overworld_pos is not None and cur_pos != self._last_overworld_pos:
+            self._overworld_blocked_streak = 0
+        self._last_overworld_pos = cur_pos
+        if self._overworld_blocked_streak >= 16:
+            rb = self._try_ring_rollback(
+                turn,
+                stagnant_turns=self._overworld_blocked_streak,
+                min_cooldown=40,
+                prefix="overworld_rollback",
+            )
+            if rb is not None:
+                self._overworld_blocked_streak = 0
+                return "load_state", rb
+        if self._overworld_blocked_streak >= 6 and (self._overworld_blocked_streak % 6) == 0:
+            self.macros.press_sequence(["B", "B", "A"], hold_frames=4, delay_frames=6)
+            if hasattr(self.memory, "unmark_blocked_tile"):
+                for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+                    self.memory.unmark_blocked_tile(map_id, px + dx, py + dy)
         raw_warps = state.map_events.get("warps") or []
         cycle_note = self._detect_map_cycle(map_id, turn, px=px, py=py, warps=raw_warps)
         # Outdoor maps share world coordinates: pool tiles across map ids (see MemoryStore docs).
@@ -863,7 +865,11 @@ class FastExplorerWorker:
                         lims = self._oob_limits.setdefault(map_id, [])
                         if lim not in lims:
                             lims.append(lim)
-                if reason in ("target_out_of_map_range", "ui_changed:cutscene_or_locked", "no_path_found") or reason.startswith(("cannot_move_in_state:", "cannot_navigate_in_state:")):
+                if (
+                    reason in ("target_out_of_map_range", "ui_changed:cutscene_or_locked", "no_path_found", "too_many_obstacles")
+                    or (reason == "max_steps_reached" and int(res.get("steps_taken", 0)) == 0)
+                    or (reason.startswith(("cannot_move_in_state:", "cannot_navigate_in_state:")) and not reason.endswith(":battle"))
+                ):
                     self._avoid_nav_until[(map_id, target[0], target[1])] = turn + 40
                 if reason != "no_path_found":
                     executed = True
@@ -882,6 +888,10 @@ class FastExplorerWorker:
             if reason.startswith("map_changed:"):
                 self._record_border_transition(state, reason, (px, py), direction=d)
 
+        if outcome.endswith(("->blocked", "->too_many_obstacles", "->max_steps_reached")):
+            self._overworld_blocked_streak += 1
+        elif any(tok in outcome for tok in ("->completed", "->arrived", "map_changed:", "border(", "warp(")):
+            self._overworld_blocked_streak = 0
         if cycle_note:
             outcome = f"{cycle_note};{outcome}"
         return action_name, outcome
@@ -978,14 +988,21 @@ class FastExplorerWorker:
                 )
             if rb is not None:
                 self._locked_turns = 0
+                if self._last_npc_talked is not None:
+                    npc_map, npc_id, npc_turn = self._last_npc_talked
+                    if (turn - npc_turn) <= 40:
+                        self._npc_cooldown_until[(npc_map, npc_id)] = turn + 600
+                    self._last_npc_talked = None
                 outcome = rb
                 action_name = "load_state"
             else:
-                if self._locked_turns <= 8:
+                if self._locked_turns <= 6:
                     seq = ["A"]
+                elif self._locked_turns <= 14:
+                    seq = ["B"]
                 else:
                     escape_cycle = (["B"], ["A"], ["Down", "A"], ["B", "B"], ["Up", "A"], ["Left", "A"], ["Right", "A"])
-                    seq = escape_cycle[(self._locked_turns - 9) % len(escape_cycle)]
+                    seq = escape_cycle[(self._locked_turns - 15) % len(escape_cycle)]
                 res = self.macros.press_sequence(seq, hold_frames=4, delay_frames=4)
                 outcome = f"press_{'+'.join(seq)}:{res}"
                 action_name = "press_sequence"
@@ -993,6 +1010,12 @@ class FastExplorerWorker:
             self._reset_battle_state()
             self._locked_turns = 0
             action_name, outcome = self._step_overworld(state, turn, tick)
+            if "cannot_navigate_in_state:battle" in outcome:
+                live_state = self.ram.read_state()
+                if getattr(live_state, "game_loaded", False) and live_state.ui_state == "battle":
+                    state = live_state
+                    outcome = self._step_battle(state, turn=turn)
+                    action_name = "battle_step"
 
         cur_map = state.overworld.get("map_id") if state.game_loaded else None
         cur_x = state.overworld.get("x") if state.game_loaded else None

@@ -108,6 +108,21 @@ def can_capture_pokemon(state: Any) -> tuple[bool, str | None, str | None]:
     return True, None, None
 
 
+_RAW_AND_OVERWORLD_IN_BATTLE: frozenset[str] = frozenset({
+    "tap_screen",
+    "press_sequence",
+    "go_to_connected_map",
+    "enter_building",
+    "enter_warp",
+    "navigate_to",
+    "move_steps",
+    "explore_direction",
+    "talk_npc",
+    "interact_target",
+    "heal_at_pokecenter",
+})
+
+
 def filter_battle_tools(
     tools: list[dict[str, Any]],
     state: Any,
@@ -117,15 +132,17 @@ def filter_battle_tools(
     """Hard-filter illegal or watchdog-blacklisted battle tools before prompting the LLM."""
     capture_ok, _, _ = can_capture_pokemon(state)
     battle = getattr(state, "battle", None) or {}
-    in_trainer_battle = (
-        bool(getattr(state, "game_loaded", False))
-        and bool(battle.get("active"))
-        and battle.get("is_wild") is False
-    )
+    in_battle = bool(getattr(state, "game_loaded", False)) and bool(battle.get("active"))
+    in_trainer_battle = in_battle and battle.get("is_wild") is False
 
     filtered: list[dict[str, Any]] = []
+    battle_move_tool: dict[str, Any] | None = None
     for tool in tools:
         name = str(tool.get("name", ""))
+        if name == "battle_move":
+            battle_move_tool = tool
+        if in_battle and name in _RAW_AND_OVERWORLD_IN_BATTLE:
+            continue
         if name in ("throw_pokeball", "capture") and not capture_ok:
             continue
         if name == "battle_run" and in_trainer_battle:
@@ -138,6 +155,9 @@ def filter_battle_tools(
         ):
             continue
         filtered.append(tool)
+
+    if in_battle and battle_move_tool is not None and not any(t.get("name") in _BATTLE_TOOL_NAMES for t in filtered):
+        filtered.append(battle_move_tool)
     return filtered
 
 
@@ -245,12 +265,13 @@ def _wait_for_menu_state(
     *,
     max_polls: int = 6,
     step_frames: int = 4,
+    fallback_frames: int | None = None,
 ) -> tuple[bool, Any]:
     """Verify battle menu transition in RAM when `battle['menu_state']` is available."""
     state = ram.read_state()
     battle = getattr(state, "battle", None) or {}
     if battle.get("menu_state") is None:
-        macros._sleep_frames(step_frames)
+        macros._sleep_frames(fallback_frames if fallback_frames is not None else step_frames)
         return True, ram.read_state()
 
     for _ in range(max(1, int(max_polls))):
@@ -607,20 +628,20 @@ def battle_move(
             break
 
         cur_menu = (getattr(live_state, "battle", None) or {}).get("menu_state")
-        if cur_menu not in (None, "main") or attempt > 0:
-            macros.press_sequence(["B", "B"], hold_frames=4, delay_frames=6)
-            _wait_for_menu_state(macros, ram, {"main"}, max_polls=4, step_frames=4)
+        if cur_menu is None or cur_menu != "main" or attempt > 0:
+            macros.press_sequence(["B", "B", "A", "A"], hold_frames=4, delay_frames=6)
+            _wait_for_menu_state(macros, ram, {"main"}, max_polls=4, step_frames=4, fallback_frames=15)
 
         macros.tap_screen(int(fight_xy.get("x", 128)), int(fight_xy.get("y", 96)), hold_frames=6)
-        _wait_for_menu_state(macros, ram, {"fight"}, max_polls=6, step_frames=4)
+        _wait_for_menu_state(macros, ram, {"fight"}, max_polls=6, step_frames=4, fallback_frames=28)
 
         macros.tap_screen(tx, ty, hold_frames=6)
-        macros._sleep_frames(12)
-        macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=8)
+        macros._sleep_frames(20)
+        macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=10)
 
         after = ram.read_state()
         quiet_polls = 0
-        for _ in range(10):
+        for poll_idx in range(10):
             dlg = str(getattr(after, "dialogue_text", "") or "").strip()
             if dlg and (not battle_messages or battle_messages[-1] != dlg[:140]):
                 battle_messages.append(dlg[:140])
@@ -639,8 +660,10 @@ def battle_move(
                 quiet_polls = 0
             if dlg or after.ui_state == "dialogue":
                 macros.press_sequence(["A"], hold_frames=4, delay_frames=8)
+            elif after.ui_state == "battle" and not hp_changed and poll_idx % 2 == 1:
+                macros.press_sequence(["A"], hold_frames=4, delay_frames=8)
             else:
-                macros._sleep_frames(12)
+                macros._sleep_frames(20)
             after = ram.read_state()
 
         diag_code = _classify_battle_dialogue(battle_messages)
@@ -746,16 +769,28 @@ def battle_run(
             }
 
         cur_menu = (getattr(live_state, "battle", None) or {}).get("menu_state")
-        if cur_menu not in (None, "main") or attempt > 0:
-            macros.press_sequence(["B", "B"], hold_frames=4, delay_frames=6)
-            _wait_for_menu_state(macros, ram, {"main"}, max_polls=4, step_frames=4)
+        if cur_menu is None or cur_menu != "main" or attempt > 0:
+            macros.press_sequence(["B", "B", "A", "A"], hold_frames=4, delay_frames=6)
+            _wait_for_menu_state(macros, ram, {"main"}, max_polls=4, step_frames=4, fallback_frames=15)
 
         macros.tap_screen(int(run_xy.get("x", 210)), int(run_xy.get("y", 160)), hold_frames=6)
-        macros._sleep_frames(12)
-        macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+        macros._sleep_frames(20)
+        macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=8)
 
-        post_msgs, after = _clear_battle_dialogue(macros, ram, max_presses=8, step_frames=6)
+        post_msgs, after = _clear_battle_dialogue(macros, ram, max_presses=6, step_frames=6)
         all_msgs.extend(post_msgs)
+        for _ in range(6):
+            if not (getattr(after, "battle", None) or {}).get("active") or after.ui_state != "battle":
+                break
+            diag_now = _classify_battle_dialogue(all_msgs)
+            if diag_now in ("TRAINER_BATTLE", "CANNOT_ESCAPE"):
+                break
+            macros._sleep_frames(18)
+            dlg_now = str(getattr(after, "dialogue_text", "") or "").strip()
+            if dlg_now and (not all_msgs or all_msgs[-1] != dlg_now[:140]):
+                all_msgs.append(dlg_now[:140])
+            macros.press_sequence(["A"], hold_frames=4, delay_frames=6)
+            after = ram.read_state()
 
         if not (getattr(after, "battle", None) or {}).get("active") or after.ui_state != "battle":
             return {

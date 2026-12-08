@@ -3185,6 +3185,246 @@ def test_phase4_decomposition_and_unified_client() -> None:
     print("[PASS] Phase 4 module decomposition & unified Ollama/Gemini client tests")
 
 
+def test_swarm_log_regression_fixes() -> None:
+    import tempfile
+    import play_agent
+    from action_macros import ActionMacros
+    from battle_controller import battle_move, battle_run, filter_battle_tools
+    from fast_explorer import FastExplorerWorker
+    from library import GameLibrary
+    from memory_store import MemoryStore
+    from pokemon_pearl_ram import PearlGameState
+    from state_builder import AGENT_TOOLS
+    from watchdog import ProgressWatchdog
+
+    lib = GameLibrary()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        mem = MemoryStore(tmp_path / "mem.sqlite", worker_id="test")
+        try:
+            mock = FakeMCPClient()
+            wd = ProgressWatchdog(mock, mem, savestate_dir=tmp_path)
+
+            # 1. filter_battle_tools hides raw UI & overworld tools in battle, keeps battle_move fallback
+            battle_st = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                party=[{"slot": 1, "species": "Chimchar", "hp": 19, "max_hp": 19, "level": 5, "status": "OK", "moves": [{"slot": 1, "name": "Scratch", "pp": 35}]}],
+                bag={"pokeballs": [{"id": 4, "name": "Poké Ball", "qty": 3}]},
+                battle={
+                    "active": True,
+                    "is_wild": True,
+                    "opponent": {"species": "Starly", "hp": 14, "max_hp": 14, "level": 3, "status": "OK"},
+                    "moves": [{"slot": 1, "name": "Scratch", "type": "Normal", "pp": 35, "touch_x": 68, "touch_y": 66}],
+                },
+            )
+            filtered_names = {t["name"] for t in filter_battle_tools(AGENT_TOOLS, battle_st, watchdog=wd, turn=1)}
+            for forbidden in ("tap_screen", "press_sequence", "go_to_connected_map", "enter_building", "navigate_to", "move_steps", "talk_npc"):
+                assert forbidden not in filtered_names, f"{forbidden} should be filtered out in battle"
+            assert "battle_move" in filtered_names
+
+            wd.record_battle_outcome("battle_move", False, turn=1, error_code="MENU_DESYNC")
+            wd.record_battle_outcome("battle_run", False, turn=1, error_code="MENU_DESYNC")
+            wd.record_battle_outcome("throw_pokeball", False, turn=1, error_code="NO_POKEBALLS")
+            wd.record_battle_outcome("battle_use_item", False, turn=1, error_code="MENU_DESYNC")
+            wd.record_battle_outcome("switch_pokemon", False, turn=1, error_code="MENU_DESYNC")
+            wd.record_battle_outcome("decide_move_learn", False, turn=1, error_code="MENU_DESYNC")
+            fallback_names = {t["name"] for t in filter_battle_tools(AGENT_TOOLS, battle_st, watchdog=wd, turn=1)}
+            assert "battle_move" in fallback_names, "battle_move must remain as last-resort combat tool"
+
+            # 2. battle_move & battle_run work when menu_state is None and dialogue_text is empty
+            class _NoMenuStateRAM:
+                def __init__(self) -> None:
+                    self.calls = 0
+                    self.mode = "move"
+
+                def read_state(self) -> PearlGameState:
+                    self.calls += 1
+                    if self.mode == "move":
+                        opp_hp = 8 if self.calls >= 6 else 14
+                        return PearlGameState(
+                            game_loaded=True,
+                            ui_state="battle",
+                            party=[{"slot": 1, "species": "Chimchar", "hp": 19, "max_hp": 19, "level": 5}],
+                            battle={
+                                "active": True,
+                                "is_wild": True,
+                                "opponent": {"species": "Starly", "hp": opp_hp, "max_hp": 14, "level": 3},
+                                "moves": [{"slot": 1, "name": "Scratch", "type": "Normal", "pp": 35, "touch_x": 68, "touch_y": 66}],
+                            },
+                        )
+                    if self.calls >= 6:
+                        return PearlGameState(game_loaded=True, ui_state="overworld", can_move=True, overworld={"map_id": 342, "x": 100, "y": 870})
+                    return PearlGameState(
+                        game_loaded=True,
+                        ui_state="battle",
+                        battle={"active": True, "is_wild": True, "opponent": {"species": "Starly", "hp": 14, "max_hp": 14}},
+                    )
+
+            class _StubMacros:
+                def __init__(self, ram: Any) -> None:
+                    self.ram = ram
+                    self.sleeps: list[int] = []
+                    self.seqs: list[list[str]] = []
+                    self.taps: list[tuple[int, int]] = []
+
+                def _sleep_frames(self, f: int) -> None:
+                    self.sleeps.append(f)
+
+                def press_sequence(self, buttons: list[str], hold_frames: int = 4, delay_frames: int = 4) -> dict[str, Any]:
+                    self.seqs.append(list(buttons))
+                    return {"pressed": list(buttons)}
+
+                def tap_screen(self, x: int, y: int, hold_frames: int = 6) -> dict[str, Any]:
+                    self.taps.append((x, y))
+                    return {"tapped": {"x": x, "y": y}}
+
+            nm_ram = _NoMenuStateRAM()
+            nm_macros = _StubMacros(nm_ram)
+            mv_res = battle_move(nm_macros, nm_ram, 1, max_attempts=1)
+            assert mv_res["used"] is True and mv_res["opp_hp"] == 8
+            assert 15 in nm_macros.sleeps and 28 in nm_macros.sleeps
+
+            nm_ram.mode = "run"
+            nm_ram.calls = 0
+            run_res = battle_run(nm_macros, nm_ram, max_attempts=1)
+            assert run_res["escaped"] is True
+
+            # 3. play_agent does not blacklist nav on battle interruption & falls back to battle_move
+            wd2 = ProgressWatchdog(mock, mem, savestate_dir=tmp_path)
+            for t in (1, 2):
+                play_agent._record_tool_side_effects(
+                    tname="go_to_connected_map",
+                    targs={"target_map_name": "Sandgem Town"},
+                    res={"arrived": False, "reason": "not_in_overworld:battle"},
+                    turn=t,
+                    state=battle_st,
+                    ram_reader=nm_ram,  # type: ignore[arg-type]
+                    memory=mem,
+                    watchdog=wd2,
+                )
+            assert not wd2.is_nav_blacklisted("go_to_connected_map", "Sandgem Town", turn=3)
+
+            class _EmptyLLM:
+                def chat(self, **kwargs: Any) -> dict[str, Any]:
+                    return {"message": {"content": "", "tool_calls": []}, "done_reason": "stop"}
+
+                def chat_with_tools(self, **kwargs: Any) -> dict[str, Any]:
+                    return {"message": {"content": "", "tool_calls": []}, "done_reason": "stop"}
+
+                def parse_tool_calls(self, resp: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+                    return [], {"content": ""}, ""
+
+            class _LocalFakeRAM:
+                def __init__(self, st: PearlGameState) -> None:
+                    self.state = st
+                    self.profile = None
+
+                def read_state(self) -> PearlGameState:
+                    return self.state
+
+            fake_ram_b = _LocalFakeRAM(battle_st)
+            fb_macros = ActionMacros(mock, fake_ram_b, mem, frame_sleep=0.0)
+            turn_info = play_agent.run_single_turn(
+                turn=1,
+                ollama=_EmptyLLM(),
+                mcp=mock,
+                ram_reader=fake_ram_b,  # type: ignore[arg-type]
+                macros=fb_macros,
+                library=lib,
+                memory=mem,
+                watchdog=wd2,
+                model="qwen3:30b-a3b",
+                native_tools=True,
+                use_screenshot=False,
+            )
+            assert turn_info["actions"][0]["name"] == "battle_move"
+
+            # 4. FastExplorerWorker: too_many_obstacles avoidance, roam->blocked recovery, trainer no-run, locked B & NPC ban
+            ring_path = tmp_path / "ring_0.ml1"
+            ring_path.write_bytes(b"RING")
+
+            class _BlockedWorkerMacros:
+                def __init__(self, ram: Any) -> None:
+                    self.ram = ram
+                    self.seqs: list[list[str]] = []
+                    self.nav_calls = 0
+
+                def _sleep_frames(self, f: int) -> None:
+                    pass
+
+                def press_sequence(self, buttons: list[str], hold_frames: int = 4, delay_frames: int = 4) -> dict[str, Any]:
+                    self.seqs.append(list(buttons))
+                    return {"pressed": list(buttons)}
+
+                def tap_screen(self, x: int, y: int, hold_frames: int = 6) -> dict[str, Any]:
+                    return {"tapped": {"x": x, "y": y}}
+
+                def navigate_to(self, x: int, y: int, max_steps: int = 12, run: bool = True, turn_num: int = 0) -> dict[str, Any]:
+                    self.nav_calls += 1
+                    return {"arrived": False, "steps_taken": 0, "reason": "too_many_obstacles"}
+
+                def move_steps(self, d: str, count: int = 6, run: bool = True, turn_num: int = 0) -> dict[str, Any]:
+                    return {"stopped_reason": "blocked"}
+
+                def wait_seconds(self, s: float) -> None:
+                    pass
+
+            ov_st = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                can_move=True,
+                overworld={"map_id": 418, "map_name": "Sandgem Town", "x": 4, "y": 9},
+                map_events={"warps": [], "npcs": []},
+            )
+            fe_ram = _LocalFakeRAM(ov_st)
+            fe_macros = _BlockedWorkerMacros(fe_ram)
+            fe_wd = ProgressWatchdog(mock, mem, savestate_dir=tmp_path)
+            worker = FastExplorerWorker(mock, fe_ram, fe_macros, lib, mem, fe_wd, rng_seed=7)  # type: ignore[arg-type]
+            worker.navigator = None  # force local frontier nav / roam
+            mem.mark_blocked_tile(418, 5, 9)
+
+            outcomes_fe = [worker.step(t)["outcome"] for t in range(1, 20)]
+            assert any("B" in s and "A" in s for s in fe_macros.seqs), "Expected B,B,A recovery on blocked streak"
+            assert (418, 5, 9) not in mem.get_blocked_tiles(418), "Adjacent blocked tiles should be cleared on recovery"
+            assert any(o.startswith("overworld_rollback:") for o in outcomes_fe), f"Expected overworld_rollback, got {outcomes_fe}"
+
+            # Trainer battle never attempts battle_run
+            trainer_st = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                party=[{"slot": 1, "species": "Chimchar", "hp": 19, "max_hp": 19, "level": 5}],
+                battle={
+                    "active": True,
+                    "is_wild": False,
+                    "opponent": {"species": "Starly", "hp": 14, "max_hp": 14, "level": 5},
+                    "moves": [{"slot": 1, "name": "Scratch", "type": "Normal", "pp": 35, "touch_x": 68, "touch_y": 66}],
+                },
+            )
+            worker._reset_battle_state()
+            worker._battle_turns = 15
+            tr_out = worker._step_battle(trainer_st, turn=25)
+            assert tr_out.startswith("battle_move:"), f"Trainer battle must not run, got {tr_out}"
+
+            # locked_rollback after talk_npc bans the triggering NPC
+            worker._last_npc_talked = (418, 0, 30)
+            worker._locked_turns = 29
+            worker._last_rollback_turn = -100
+            fe_ram.state = PearlGameState(
+                game_loaded=True,
+                ui_state="cutscene_or_locked",
+                can_move=False,
+                overworld={"map_id": 418, "x": 7, "y": 8},
+            )
+            rb_info = worker.step(35)
+            assert rb_info["outcome"].startswith("locked_rollback:")
+            assert worker._npc_cooldown_until.get((418, 0), 0) >= 600
+        finally:
+            mem.close()
+
+    print("[PASS] Swarm & VLM log regression fixes (tool filter, battle fallback, blocked/NPC recovery)")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -3214,6 +3454,7 @@ def main() -> int:
     test_phase2_hardened_battle_and_capture()
     test_phase3_swarm_rewards_and_border_crossing()
     test_phase4_decomposition_and_unified_client()
+    test_swarm_log_regression_fixes()
     return 0
 
 
