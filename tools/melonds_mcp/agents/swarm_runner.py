@@ -10,6 +10,7 @@ non-LLM explorer workers (`fast_explorer.py`) sharing one SQLite Knowledge Base.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import signal
@@ -69,6 +70,24 @@ def _wait_for_port(host: str, port: int, timeout: float = 15.0) -> None:
         except OSError:
             time.sleep(0.2)
     raise TimeoutError(f"Timed out waiting for melonDS MCP port {host}:{port}")
+
+
+def read_swarm_progress(state_dir: Path) -> dict[str, Any]:
+    """Read shared best_checkpoint.json milestone progress for swarm monitoring."""
+    meta_path = Path(state_dir) / "best_checkpoint.json"
+    if not meta_path.is_file():
+        return {"best_score": 0.0, "max_tier": 0, "map_id": None, "milestones": [], "maps": []}
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        return {
+            "best_score": float(meta.get("best_score", 0.0)),
+            "max_tier": int(meta.get("max_tier", 0)),
+            "map_id": meta.get("map_id"),
+            "milestones": list(meta.get("milestones", [])),
+            "maps": list(meta.get("maps", [])),
+        }
+    except Exception:
+        return {"best_score": 0.0, "max_tier": 0, "map_id": None, "milestones": [], "maps": []}
 
 
 def main() -> int:
@@ -216,6 +235,8 @@ def main() -> int:
             print(f"[swarm] FastExplorer ({wid}) started on port {port}")
 
         print(f"[swarm] Running {args.workers} workers sharing {shared_db}. Press Ctrl+C to stop.")
+        last_max_tier = -1
+        last_milestones: tuple[str, ...] = ()
         while not stop_requested:
             for idx, (eproc, emu_cmd, wdir, sdir) in list(emu_procs.items()):
                 if eproc.poll() is not None and not stop_requested:
@@ -251,6 +272,16 @@ def main() -> int:
                     elif worker_restarts[wid] == 5:
                         print(f"[swarm] Worker {wid} exited (code={rc}); max restarts reached.")
                         worker_restarts[wid] = 6  # log once
+            prog = read_swarm_progress(state_dir)
+            cur_milestones = tuple(prog.get("milestones") or ())
+            cur_tier = int(prog.get("max_tier", 0))
+            if cur_tier > last_max_tier or cur_milestones != last_milestones:
+                last_max_tier = cur_tier
+                last_milestones = cur_milestones
+                print(
+                    f"[swarm] Milestone update: tier={cur_tier} map={prog.get('map_id')} "
+                    f"score={prog.get('best_score')} milestones={list(cur_milestones)}"
+                )
             time.sleep(1.0)
         return 0
     finally:

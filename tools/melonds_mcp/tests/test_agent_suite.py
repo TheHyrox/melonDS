@@ -2870,6 +2870,321 @@ def test_phase2_hardened_battle_and_capture() -> None:
     print("[PASS] Phase 2 hardened battle, capture filtering, dialogue recovery & 10+2 gate tests")
 
 
+def test_phase3_swarm_rewards_and_border_crossing() -> None:
+    from action_macros import VALID_DIRECTIONS, ActionMacros
+    from fast_explorer import FastExplorerWorker
+    from library import GameLibrary
+    from map_tiers import progression_milestone_bonus, rank_open_borders
+    from memory_store import MemoryStore
+    from pokemon_pearl_ram import PearlGameState, PokemonPearlRAMReader
+    from swarm_runner import read_swarm_progress
+    from watchdog import ProgressWatchdog
+
+    lib = GameLibrary()
+
+    # 1. Capped/decaying local rewards + progression milestones
+    with tempfile.TemporaryDirectory() as td:
+        mem = MemoryStore(Path(td) / "mem.sqlite", worker_id="fast-1")
+        try:
+            mock = FakeMCPClient()
+            wd = ProgressWatchdog(mock, mem, Path(td) / "saves", savestate_interval_sec=0.0)
+            st_r201 = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 342, "map_name": "Route 201", "x": 140, "y": 845, "badges": []},
+                party=[{"slot": 1, "species_id": 390, "species": "Chimchar", "level": 5, "hp": 20, "max_hp": 20, "xp": 150}],
+                bag={"key_items": [{"id": 442, "name": "Parcel", "qty": 1}]},
+            )
+            wd.on_turn(1, st_r201)
+
+            # Visit 60 tiles on Route 201, then 150 tiles -> score must cap at 62.5 tile points
+            for idx in range(60):
+                mem.record_visited_tile(342, 100 + idx, 845, turn=idx + 1)
+            score_60 = wd.compute_progress_score(st_r201)
+            for idx in range(60, 150):
+                mem.record_visited_tile(342, 100 + idx, 845, turn=idx + 1)
+            score_150 = wd.compute_progress_score(st_r201)
+            assert score_60 == score_150, f"Expected tile score to cap after 50 tiles: {score_60} vs {score_150}"
+
+            # Farming 10 wild battles on Route 201 decays & caps battle reward
+            for b_idx in range(10):
+                st_b = PearlGameState(
+                    game_loaded=True,
+                    ui_state="battle",
+                    overworld={"map_id": 342, "map_name": "Route 201", "x": 140, "y": 845, "badges": []},
+                    party=st_r201.party,
+                    battle={"active": True, "is_wild": True, "opponent": {"hp": 10, "max_hp": 10}},
+                )
+                wd.on_turn(200 + b_idx * 3, st_b)
+                st_b2 = PearlGameState(
+                    game_loaded=True,
+                    ui_state="battle",
+                    overworld={"map_id": 342, "map_name": "Route 201", "x": 140, "y": 845, "badges": []},
+                    party=st_r201.party,
+                    battle={"active": True, "is_wild": True, "opponent": {"hp": 0, "max_hp": 10}},
+                )
+                wd.on_turn(201 + b_idx * 3, st_b2)
+                wd.on_turn(202 + b_idx * 3, st_r201)
+            assert wd._battle_damage_reward <= 60.0
+            assert wd._battles_cleared_reward == 35.0, f"Expected 20+10+5=35 clear cap, got {wd._battles_cleared_reward}"
+
+            # XP farming on Route 201 is capped per tier
+            st_xp_farm = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 342, "map_name": "Route 201", "x": 140, "y": 845, "badges": []},
+                party=[{"slot": 1, "species_id": 390, "species": "Chimchar", "level": 5, "hp": 20, "max_hp": 20, "xp": 999999}],
+            )
+            st_xp_mid = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 342, "map_name": "Route 201", "x": 140, "y": 845, "badges": []},
+                party=[{"slot": 1, "species_id": 390, "species": "Chimchar", "level": 5, "hp": 20, "max_hp": 20, "xp": 50000}],
+            )
+            assert wd.compute_progress_score(st_xp_farm) == wd.compute_progress_score(st_xp_mid)
+
+            # Entering Sandgem Town, Route 202, Jubilife City, Trainers' School, Oreburgh City + story milestones
+            b_r201, _ = progression_milestone_bonus({342}, st_r201, had_parcel=True)
+            b_sand, ach_sand = progression_milestone_bonus({342, 418}, st_r201, had_parcel=True)
+            b_jubilife, ach_jub = progression_milestone_bonus({342, 418, 343, 3, 29}, st_r201, had_parcel=True)
+            assert b_sand > b_r201 and "map:Sandgem Town" in ach_sand
+            assert b_jubilife > b_sand and {"map:Route 202", "map:Jubilife City", "map:Trainers' School"}.issubset(ach_jub)
+
+            st_story = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 45, "map_name": "Oreburgh City", "x": 300, "y": 750, "badges": ["Coal"]},
+                party=st_r201.party,
+                bag={"key_items": [{"id": 443, "name": "Town Map", "qty": 1}, {"id": 450, "name": "Pokétch", "qty": 1}]},
+            )
+            b_ore, ach_ore = progression_milestone_bonus({342, 418, 343, 3, 29, 344, 290, 45}, st_story, had_parcel=True)
+            assert {"story:parcel_delivered", "story:poketch_obtained", "story:badge_1_coal", "map:Oreburgh City"}.issubset(ach_ore)
+            assert b_ore > b_jubilife
+
+            # Watchdog persists milestones in best_checkpoint.json & swarm_runner reads it
+            wd.on_turn(250, st_story)
+            prog = read_swarm_progress(Path(td) / "saves")
+            assert "story:badge_1_coal" in prog["milestones"] and prog["max_tier"] >= 8
+        finally:
+            mem.close()
+
+    # 2. rank_open_borders prefers forward progression over backtracking
+    r201_borders = lib.get_open_borders(342)
+    ranked_r201 = rank_open_borders(342, r201_borders, {342})
+    assert int(ranked_r201[0]["target_map_id"]) == 418
+
+    # 3. Verification Gate: all 3 FastExplorerWorker roles advance Route 201 -> Sandgem -> Route 202 -> Jubilife
+    class _CorridorSimEnv:
+        def __init__(self, profile: Any) -> None:
+            self.profile = profile
+            self.map_id = 342
+            self.x = 120
+            self.y = 850
+            self.facing = "Right"
+            self.blocked: set[tuple[int, int]] = {
+                (140, 845), (140, 846),  # hedge obstacle on Route 201
+                (186, 835), (187, 835),  # obstacle south of Sandgem->Route 202 border
+            }
+
+        def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+            if name in ("step_action", "inject_input"):
+                btns = args.get("buttons") or []
+                for b in btns:
+                    if b in VALID_DIRECTIONS:
+                        self.facing = b
+                        dx, dy = VALID_DIRECTIONS[b]
+                        nx, ny = self.x + dx, self.y + dy
+                        if (nx, ny) not in self.blocked:
+                            self.x, self.y = nx, ny
+                            self._update_map()
+                return {"content": [{"type": "text", "text": json.dumps({"ok": True, "frames_stepped": 6})}]}
+            return {"content": [{"type": "text", "text": json.dumps({"ok": True})}]}
+
+        def _update_map(self) -> None:
+            if self.map_id == 342:
+                if self.x >= 160 and 843 <= self.y <= 847:
+                    self.map_id = 418
+                elif self.y >= 864 and 110 <= self.x <= 113:
+                    self.map_id = 411
+            elif self.map_id == 418:
+                if self.x <= 159 and 843 <= self.y <= 847:
+                    self.map_id = 342
+                elif self.y <= 831 and 184 <= self.x <= 189:
+                    self.map_id = 343
+            elif self.map_id == 343:
+                if self.y >= 832 and 184 <= self.x <= 189:
+                    self.map_id = 418
+                elif self.y <= 799 and 170 <= self.x <= 177:
+                    self.map_id = 3
+            elif self.map_id == 3:
+                if self.y >= 800 and 170 <= self.x <= 177:
+                    self.map_id = 343
+
+        def read_state(self) -> PearlGameState:
+            return PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={
+                    "map_id": self.map_id,
+                    "map_name": lib.get_map_name(self.map_id),
+                    "x": self.x,
+                    "y": self.y,
+                    "facing": self.facing,
+                    "badges": [],
+                },
+                party=[{"slot": 1, "species_id": 390, "species": "Chimchar", "level": 5, "hp": 20, "max_hp": 20, "xp": 150}],
+                can_move=True,
+            )
+
+    ram_base = PokemonPearlRAMReader(FakeMCPClient(), library=lib)
+    for wid in ("fast-1", "fast-2", "fast-3"):
+        with tempfile.TemporaryDirectory() as td:
+            mem = MemoryStore(Path(td) / "mem.sqlite", worker_id=wid)
+            try:
+                env = _CorridorSimEnv(ram_base.profile)
+                macros = ActionMacros(env, env, mem, frame_sleep=0.0)
+                wd = ProgressWatchdog(env, mem, Path(td) / "saves", savestate_interval_sec=0.0)
+                worker = FastExplorerWorker(env, env, macros, lib, mem, wd)
+                for t in range(1, 35):
+                    worker.step(t)
+                    if 3 in mem.get_visited_maps():
+                        break
+                vmaps = mem.get_visited_maps()
+                assert {342, 418, 343, 3}.issubset(vmaps), f"Worker {wid} failed to reach Jubilife: visited={vmaps}"
+                assert 411 not in vmaps, f"Worker {wid} backtracked to Twinleaf Town: visited={vmaps}"
+            finally:
+                mem.close()
+
+    print("[PASS] Phase 3 swarm reward caps, milestones & open-border corridor gate tests")
+
+
+def test_phase4_decomposition_and_unified_client() -> None:
+    import llm_client
+    import navigator
+    import planner
+    import play_agent
+    import state_builder
+    from action_macros import ActionMacros
+    from library import GameLibrary
+    from memory_store import MemoryStore
+    from pokemon_pearl_ram import PearlMemoryProfile, PokemonPearlRAMReader, encrypt_gen4_pkm
+    from watchdog import ProgressWatchdog
+
+    # 1. Verify decomposition boundaries & slim play_agent.py
+    play_agent_path = Path(__file__).resolve().parents[1] / "agents" / "play_agent.py"
+    line_count = len(play_agent_path.read_text(encoding="utf-8").splitlines())
+    assert line_count < 700, f"Expected slim play_agent.py (<700 lines), got {line_count}"
+    assert hasattr(state_builder, "build_turn_prompt") and hasattr(state_builder, "AGENT_TOOLS")
+    assert hasattr(navigator, "resolve_overworld_stuck_call") and hasattr(navigator, "find_frontier_fallback")
+    assert hasattr(planner, "decide_turn_actions") and hasattr(planner, "dispatch_agent_tool")
+    assert hasattr(llm_client, "create_llm_client") and hasattr(llm_client, "extract_tool_calls")
+
+    # 2. Verification Gate: run_single_turn works with BOTH Ollama (Qwen) and Gemini via unified client
+    lib = GameLibrary()
+    mock = FakeMCPClient()
+    prof = PearlMemoryProfile()
+    base = 0x02200000
+    mock.write_u32(prof.base_ptr_addr, base)
+    mock.write_u16(base + prof.map_id_offset, 418)  # Sandgem Town
+    mock.write_s16(base + prof.x_offset, 185)
+    mock.write_s16(base + prof.y_offset, 845)
+    mock.write_ram(base + prof.facing_offset, b"\x00")
+    mock.write_u32(prof.overworld_overlay_addr, prof.overworld_overlay_sig)
+    mock.write_ram(base + prof.party_count_offset, b"\x01")
+    mock.write_ram(
+        base + prof.party_data_offset,
+        encrypt_gen4_pkm(pid=0x11223344, species_id=390, level=7, hp=24, max_hp=24, moves=[(10, 35)]),
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        mem = MemoryStore(Path(td) / "mem.sqlite", worker_id="phase4-test")
+        try:
+            ram = PokemonPearlRAMReader(mock, library=lib, profile=prof)
+            macros = ActionMacros(mock, ram, mem, frame_sleep=0.0)
+            wd = ProgressWatchdog(mock, mem, Path(td) / "saves", savestate_interval_sec=0.0)
+
+            # Ollama (Qwen) via unified client
+            qwen_client = llm_client.create_llm_client(provider="ollama", model="qwen3:14b")
+            captured_qwen_tools: list[str] = []
+
+            def _fake_qwen_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+                if path == "/api/chat":
+                    for t in payload.get("tools") or []:
+                        captured_qwen_tools.append(t["function"]["name"])
+                    return {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"function": {"name": "search_library", "arguments": {"query": "Chimchar"}}}
+                            ],
+                        },
+                        "done_reason": "stop",
+                    }
+                return {"capabilities": ["tools"]}
+
+            qwen_client._post = _fake_qwen_post  # type: ignore[method-assign]
+            res_qwen = play_agent.run_single_turn(
+                turn=1,
+                ollama=qwen_client,
+                mcp=mock,
+                ram_reader=ram,
+                macros=macros,
+                library=lib,
+                memory=mem,
+                watchdog=wd,
+                model="qwen3:14b",
+                native_tools=True,
+                use_screenshot=False,
+            )
+            assert "search_library=" in res_qwen["outcome"]
+            assert "throw_pokeball" not in captured_qwen_tools  # hard-filtered in overworld too
+
+            # Gemini via unified client
+            gem_client = llm_client.create_llm_client(
+                provider="gemini", model="gemini-2.5-flash", api_key="test-key"
+            )
+            gem_client.min_interval_sec = 0.0
+            captured_gem_tools: list[str] = []
+
+            def _fake_gem_post(url: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+                for decl in (payload.get("tools") or [{}])[0].get("functionDeclarations") or []:
+                    captured_gem_tools.append(decl["name"])
+                return {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "parts": [
+                                    {"functionCall": {"name": "search_library", "args": {"query": "Starly"}}}
+                                ]
+                            },
+                        }
+                    ]
+                }
+
+            gem_client._post_json = _fake_gem_post  # type: ignore[method-assign]
+            res_gem = play_agent.run_single_turn(
+                turn=2,
+                ollama=gem_client,
+                mcp=mock,
+                ram_reader=ram,
+                macros=macros,
+                library=lib,
+                memory=mem,
+                watchdog=wd,
+                model="gemini-2.5-flash",
+                native_tools=True,
+                use_screenshot=False,
+            )
+            assert "search_library=" in res_gem["outcome"]
+            assert captured_qwen_tools == captured_gem_tools
+        finally:
+            mem.close()
+
+    print("[PASS] Phase 4 module decomposition & unified Ollama/Gemini client tests")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -2897,6 +3212,8 @@ def main() -> int:
     test_pearl_rev5_ram_fixes()
     test_phase1_map_graph_and_open_border_navigation()
     test_phase2_hardened_battle_and_capture()
+    test_phase3_swarm_rewards_and_border_crossing()
+    test_phase4_decomposition_and_unified_client()
     return 0
 
 

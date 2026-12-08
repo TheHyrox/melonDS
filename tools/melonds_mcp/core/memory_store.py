@@ -470,6 +470,13 @@ class MemoryStore:
         ).fetchone()
         return {"unique_tiles": int(row["tiles"]), "unique_maps": int(row["maps"])}
 
+    def get_visited_tiles_per_map(self) -> dict[int, int]:
+        rows = self.conn.execute(
+            "SELECT map_id, COUNT(*) AS cnt FROM visited_tiles WHERE worker_id = ? GROUP BY map_id",
+            (self.worker_id,),
+        ).fetchall()
+        return {int(r["map_id"]): int(r["cnt"]) for r in rows}
+
     def get_visited_tiles(self, map_id: int) -> set[tuple[int, int]]:
         rows = self.conn.execute(
             "SELECT x, y FROM visited_tiles WHERE worker_id = ? AND map_id = ?",

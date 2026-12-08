@@ -22,7 +22,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
 from library import GameLibrary
 from memory_store import MemoryStore
-from ollama_agent import MCPStdioClient
+from llm_client import MCPStdioClient
 from pokemon_pearl_ram import PearlGameState, PokemonPearlRAMReader, render_local_ascii_map
 
 FACING_ARROWS = {

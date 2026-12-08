@@ -8,9 +8,10 @@ caves, gatehouses) and verifies every map transition directly against RAM.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
-from action_macros import VALID_DIRECTIONS
+from action_macros import VALID_DIRECTIONS, _canonical_direction
 
 
 def _match_by_name_or_id(
@@ -477,3 +478,187 @@ def format_typed_exits(state: Any, library: Any, memory: Any) -> list[str]:
         lines.append("Building Doors / Warps (use enter_building): none")
 
     return lines
+
+
+def find_frontier_fallback(
+    state: Any,
+    memory: Any,
+    *,
+    max_radius: int = 30,
+) -> dict[str, Any] | None:
+    """Return a navigate_to tool call to the nearest unexplored tile, or None."""
+    if not getattr(state, "game_loaded", False) or getattr(state, "ui_state", "") != "overworld":
+        return None
+    cur_mid = state.overworld.get("map_id")
+    px, py = state.overworld.get("x"), state.overworld.get("y")
+    if cur_mid is None or px is None or py is None:
+        return None
+    try:
+        from fast_explorer import _find_nearest_frontier
+
+        if hasattr(memory, "get_exploration_tiles"):
+            vis_fb, blk_fb = memory.get_exploration_tiles(int(cur_mid), int(px), int(py), swarm=False)
+        else:
+            vis_fb = memory.get_visited_tiles(int(cur_mid))
+            blk_fb = memory.get_blocked_tiles(int(cur_mid))
+        frontier = _find_nearest_frontier((int(px), int(py)), vis_fb, blk_fb, max_radius=max_radius)
+        if frontier is not None:
+            return {
+                "name": "navigate_to",
+                "arguments": {"x": frontier[0], "y": frontier[1], "max_steps": 20, "run": True},
+            }
+    except Exception:
+        pass
+    return None
+
+
+def resolve_overworld_stuck_call(
+    tname: str,
+    targs: dict[str, Any],
+    *,
+    state: Any,
+    memory: Any,
+    watchdog: Any,
+    mcp: Any,
+    turn: int,
+) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    """Rewrite looping or invalid overworld calls into deterministic escape actions or ring rollback."""
+    if not getattr(state, "game_loaded", False) or getattr(state, "ui_state", "") != "overworld":
+        return tname, targs, None
+
+    if tname == "explore_direction":
+        req_dir = str(targs.get("direction", "")).strip().capitalize()
+        recent_dirs = [
+            str((a.get("args") or {}).get("direction", "")).strip().capitalize()
+            for a in memory.get_scratchpad().get("last_actions", [])[-4:]
+            if a.get("action") == "explore_direction" and "blocked_all_sides" in str(a.get("outcome", ""))
+        ]
+        if req_dir in VALID_DIRECTIONS and req_dir in recent_dirs:
+            perp = ("Left", "Right") if req_dir in ("Up", "Down") else ("Up", "Down")
+            opp = {"Up": "Down", "Down": "Up", "Left": "Right", "Right": "Left"}[req_dir]
+            choices = [d for d in (*perp, opp) if d not in recent_dirs] or [*perp, opp]
+            cur_mid = state.overworld.get("map_id")
+            if cur_mid is not None:
+                facts = memory.get_relevant_knowledge(map_id=int(cur_mid), limit=8)
+                recent_map_dirs = [
+                    d for d in choices
+                    if any(f.get("topic") == "map_border" and f"heading {d}" in str(f.get("fact", "")) for f in facts)
+                ]
+                choices = [d for d in (*perp, opp) if d not in recent_map_dirs] or [*perp, opp]
+            targs["direction"] = choices[(turn // 2) % len(choices)]
+
+    if watchdog.same_pos_streak >= 6:
+        recent_acts = memory.get_scratchpad().get("last_actions", [])[-6:]
+        hard_block_hits = sum(
+            1
+            for a in recent_acts
+            if any(b in str(a.get("outcome", "")) for b in ("blocked_all_sides", "too_many_obstacles"))
+        )
+        if hard_block_hits >= 2:
+            if watchdog.same_pos_streak >= (6 if hard_block_hits >= 4 else 10):
+                sdir = getattr(watchdog, "savestate_dir", None)
+                if sdir and Path(sdir).is_dir():
+                    rings = sorted(Path(sdir).glob("ring_*.ml1"), key=lambda p: p.stat().st_mtime, reverse=True)
+                    if rings:
+                        try:
+                            rb_res = mcp.call_tool("load_state", {"path": str(rings[0])})
+                            if not rb_res.get("isError"):
+                                watchdog.on_rollback()
+                                return "load_state", {"path": str(rings[0])}, {"rollback": rings[0].name}
+                        except Exception:
+                            pass
+            fb = find_frontier_fallback(state, memory, max_radius=24)
+            last_act_name = recent_acts[-1].get("action") if recent_acts else None
+            if fb is not None and last_act_name != "navigate_to":
+                tname = fb["name"]
+                targs = fb["arguments"]
+            elif last_act_name != "press_sequence":
+                tname = "press_sequence"
+                targs = {"buttons": ["B", "B", "B"], "hold_frames": 4}
+            else:
+                esc_dir = ("Left", "Up", "Right", "Down")[turn % 4]
+                tname = "explore_direction"
+                targs = {"direction": esc_dir, "max_steps": 16, "run": True}
+
+    if tname in ("enter_warp", "navigate_to"):
+        recent_acts = memory.get_scratchpad().get("last_actions", [])[-6:]
+        cutscene_lock_hits = sum(
+            1
+            for a in recent_acts
+            if a.get("action") in ("enter_warp", "navigate_to")
+            and "ui_changed:cutscene_or_locked" in str(a.get("outcome", ""))
+        )
+        same_target_fails = sum(
+            1
+            for a in recent_acts
+            if a.get("action") == tname
+            and (a.get("args") or {}).get("x") == targs.get("x")
+            and (a.get("args") or {}).get("y") == targs.get("y")
+            and any(
+                bad in str(a.get("outcome", ""))
+                for bad in ("\"warped\":false", "\"arrived\":false", "too_many_obstacles", "max_steps_reached")
+            )
+        )
+        if cutscene_lock_hits >= 2 or (watchdog.turns_since_progress >= 8 and same_target_fails >= 2):
+            esc_dir = ("Up", "Right", "Left", "Down")[(turn // 2) % 4]
+            tname = "explore_direction"
+            targs = {"direction": esc_dir, "max_steps": 16, "run": True}
+
+    missing_coords = tname in ("navigate_to", "enter_warp") and (
+        targs.get("x") is None or targs.get("y") is None
+    )
+    osc_streak = int(getattr(watchdog, "oscillation_streak", 0))
+    talk_repeat = False
+    if tname == "talk_npc":
+        recent_talks = memory.get_scratchpad().get("last_actions", [])[-4:]
+        talk_repeat = sum(
+            1
+            for a in recent_talks
+            if a.get("action") == "talk_npc"
+            and (a.get("args") or {}).get("npc_id") == targs.get("npc_id")
+        ) >= 2
+    if (
+        tname in ("move_steps", "navigate_to", "enter_warp", "talk_npc")
+        and (missing_coords or talk_repeat or watchdog.same_pos_streak >= 2 or osc_streak >= 4)
+    ):
+        try:
+            cur_mid = int(state.overworld["map_id"])
+            px, py = int(state.overworld["x"]), int(state.overworld["y"])
+            should_escape = missing_coords or talk_repeat
+            if not should_escape and tname == "move_steps":
+                dname = _canonical_direction(str(targs.get("direction", "Down")))
+                dx, dy = VALID_DIRECTIONS[dname]
+                should_escape = (px + dx, py + dy) in memory.get_blocked_tiles(cur_mid)
+            elif not should_escape and tname == "navigate_to":
+                tx, ty = targs.get("x"), targs.get("y")
+                if tx is None or ty is None or abs(int(tx) - px) + abs(int(ty) - py) > 80:
+                    should_escape = True
+                elif watchdog.same_pos_streak >= 4 or osc_streak >= 4:
+                    should_escape = True
+            elif not should_escape and tname == "enter_warp":
+                if targs.get("x") is None or targs.get("y") is None:
+                    should_escape = True
+                elif watchdog.same_pos_streak >= 4:
+                    should_escape = True
+            if should_escape:
+                visited_maps = memory.get_visited_maps()
+                warps = state.map_events.get("warps") or []
+                unvisited_warp = next((w for w in warps if int(w["dest_map_id"]) not in visited_maps), None)
+                fb = find_frontier_fallback(state, memory, max_radius=30)
+                if unvisited_warp is not None and (tname != "enter_warp" or missing_coords):
+                    tname = "enter_warp"
+                    targs = {"x": int(unvisited_warp["x"]), "y": int(unvisited_warp["y"]), "max_steps": 20}
+                elif fb is not None:
+                    tname = fb["name"]
+                    targs = fb["arguments"]
+                elif warps and (tname != "enter_warp" or missing_coords):
+                    w0 = sorted(
+                        warps,
+                        key=lambda w: (0 if int(w["dest_map_id"]) == 411 else 1, -len(memory.get_visited_tiles(int(w["dest_map_id"])))),
+                    )[0]
+                    tname = "enter_warp"
+                    targs = {"x": int(w0["x"]), "y": int(w0["y"]), "max_steps": 20}
+        except Exception:
+            pass
+
+    return tname, targs, None

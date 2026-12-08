@@ -23,7 +23,7 @@ for _p in (_MCP_ROOT, _MCP_ROOT / "core", _MCP_ROOT / "agents", _MCP_ROOT / "ui"
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 from play_agent import AGENT_TOOLS, BASE_SYSTEM_PROMPT, RAM_ONLY_SYSTEM_PROMPT
-from ollama_agent import mcp_tools_to_ollama
+from llm_client import mcp_tools_to_ollama
 
 BAD_OUTCOME_SUBSTRINGS: tuple[str, ...] = (
     "no_tool_call",

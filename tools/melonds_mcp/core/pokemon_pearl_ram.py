@@ -1225,7 +1225,7 @@ def main() -> int:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from library import GameLibrary
-    from ollama_agent import MCPStdioClient
+    from llm_client import MCPStdioClient
 
     mcp = MCPStdioClient(args.host, args.port)
     try:

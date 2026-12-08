@@ -27,8 +27,10 @@ from action_macros import VALID_DIRECTIONS, ActionMacros
 from battle_engine import BattleAnalyzer
 from game_profiles import detect_profile_from_ram, get_profile
 from library import GameLibrary
+from map_tiers import map_tier, rank_open_borders
 from memory_store import MemoryStore
-from ollama_agent import MCPStdioClient
+from navigator import OverworldNavigator
+from llm_client import MCPStdioClient
 from pokemon_pearl_ram import (
     PearlGameState,
     PearlMemoryProfile,
@@ -161,6 +163,7 @@ class FastExplorerWorker:
         self.library = library
         self.memory = memory
         self.watchdog = watchdog
+        self.navigator = OverworldNavigator(macros, library, memory) if macros is not None else None
         wid = getattr(memory, "worker_id", "default")
         default_seed, self._dir_order, self._roam_bias = _worker_exploration_profile(wid)
         self._role = _worker_role(wid)
@@ -169,6 +172,7 @@ class FastExplorerWorker:
         self._recorded_borders: set[tuple[int, int]] = set()
         self._recorded_matchups: set[tuple[str, str]] = set()
         self._failed_warps_until: dict[tuple[int, int, int], int] = {}
+        self._failed_borders_until: dict[tuple[int, int], int] = {}
         self._avoid_nav_until: dict[tuple[int, int, int], int] = {}
         self._npc_cooldown_until: dict[tuple[int, int], int] = {}
         self._npc_no_progress_count: dict[tuple[int, int], int] = {}
@@ -612,6 +616,68 @@ class FastExplorerWorker:
             return f"cycle_ban({map_id}->{prev_map})"
         return None
 
+    def _try_cross_open_border(
+        self,
+        state: PearlGameState,
+        turn: int,
+        tick: Any,
+        visited_maps: set[int],
+        local_visited_count: int,
+    ) -> tuple[bool, str, str]:
+        """Cross a forward or unvisited open map border using Phase 1 OverworldNavigator."""
+        if self.navigator is None or self.library is None:
+            return False, "", ""
+        map_id = int(state.overworld["map_id"])
+        px = int(state.overworld.get("x", 0))
+        py = int(state.overworld.get("y", 0))
+        cur_tier = map_tier(map_id)
+        open_borders = self.library.get_open_borders(map_id)
+        if not open_borders:
+            return False, "", ""
+
+        candidates = [
+            b
+            for b in open_borders
+            if not self._is_banned(map_id, int(b["target_map_id"]), turn)
+            and turn >= self._failed_borders_until.get((map_id, int(b["target_map_id"])), 0)
+        ]
+        if not candidates:
+            return False, "", ""
+
+        ranked = rank_open_borders(map_id, candidates, visited_maps)
+        best = ranked[0]
+        target_id = int(best["target_map_id"])
+        target_tier = map_tier(target_id)
+        if not (target_tier > cur_tier or (target_id not in visited_maps and target_tier >= cur_tier)):
+            return False, "", ""
+
+        if self._role == "frontier_explorer" and local_visited_count < 12 and int(getattr(tick, "turns_since_progress", 0)) < 4:
+            return False, "", ""
+
+        res = self.navigator.go_to_connected_map(str(target_id), max_steps=48, turn_num=turn)
+        if res.get("arrived"):
+            to_id = int(res.get("to_map_id") or target_id)
+            self._record_border_transition(
+                state,
+                f"map_changed:{map_id}->{to_id}",
+                (px, py),
+                direction=str(best.get("direction") or ""),
+            )
+            self._last_warp_from_map = map_id
+            self._last_warp_turn = turn
+            to_name = res.get("to_map_name") or best.get("target_map_name") or f"Map#{to_id}"
+            return True, "go_to_connected_map", f"border({map_id}->{to_id}:{to_name})"
+
+        reason = str(res.get("reason") or "border_failed")
+        steps_taken = int(res.get("steps_taken", 0))
+        if not reason.startswith("ui_changed:") and not (
+            reason == "max_steps_reached_without_border_crossing" and steps_taken > 0
+        ):
+            self._failed_borders_until[(map_id, target_id)] = turn + 8
+        if steps_taken > 0 or reason.startswith("ui_changed:"):
+            return True, "go_to_connected_map", f"border({map_id}->{target_id})->{reason}"
+        return False, "", ""
+
     def _step_overworld(self, state: PearlGameState, turn: int, tick: Any) -> tuple[str, str]:
         map_id = int(state.overworld["map_id"])
         if self._last_overworld_map_id is not None and map_id != self._last_overworld_map_id:
@@ -709,6 +775,16 @@ class FastExplorerWorker:
                 executed = True
 
         if not executed and self._post_rollback_roam_turns <= 0:
+            local_cnt = len(self.memory.get_visited_tiles(map_id))
+            crossed, border_act, border_out = self._try_cross_open_border(
+                state, turn, tick, visited_maps, local_cnt
+            )
+            if crossed:
+                action_name = border_act
+                outcome = border_out
+                executed = True
+
+        if not executed and self._post_rollback_roam_turns <= 0:
             # Avoid picking known warp tiles to already-visited maps or recently failed nav targets as frontiers.
             avoid_warps = {
                 (int(w["x"]), int(w["y"]))
@@ -720,6 +796,16 @@ class FastExplorerWorker:
                     del self._avoid_nav_until[(amid, ax, ay)]
                 elif amid == map_id:
                     avoid_warps.add((ax, ay))
+            # Avoid wandering backward across lower-tier open borders during local BFS.
+            if self.library is not None:
+                cur_tier = map_tier(map_id)
+                for ob in self.library.get_open_borders(map_id):
+                    if map_tier(int(ob["target_map_id"])) < cur_tier:
+                        x_lo, x_hi = int(ob["x_range"][0]), int(ob["x_range"][1])
+                        y_lo, y_hi = int(ob["y_range"][0]), int(ob["y_range"][1])
+                        for bx in range(min(x_lo, x_hi), max(x_lo, x_hi) + 1):
+                            for by in range(min(y_lo, y_hi), max(y_lo, y_hi) + 1):
+                                avoid_warps.add((bx, by))
             # Keep away from borders whose crossing is currently banned (anti ping-pong).
             for (fmap, tmap), tiles in self._crossing_targets.items():
                 if fmap == map_id and self._is_banned(fmap, tmap, turn):
@@ -761,14 +847,15 @@ class FastExplorerWorker:
                 outcome = f"nav({target[0]},{target[1]})->{reason}"
                 if reason.startswith("map_changed:"):
                     self._record_border_transition(state, reason, (px, py), target)
+                    to_id = None
                     try:
                         to_id = int(reason.split("->", 1)[1])
                         self._crossing_targets.setdefault((map_id, to_id), set()).add(target)
                     except (IndexError, ValueError):
                         pass
-                    # Map ids split the world by region: anything beyond this crossing belongs to another map.
+                    # Only treat a border crossing as an OOB limit if it leads to a lower-tier map.
                     dx, dy = target[0] - px, target[1] - py
-                    if dx or dy:
+                    if (dx or dy) and to_id is not None and map_tier(to_id) < map_tier(map_id):
                         if abs(dx) >= abs(dy):
                             lim = ("x", 1 if dx > 0 else -1, target[0])
                         else:

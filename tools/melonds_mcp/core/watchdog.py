@@ -72,7 +72,13 @@ class ProgressWatchdog:
         self._prev_opp_hp: int | None = None
         self._prev_state_sig: tuple[Any, ...] | None = None
         self._battle_damage_reward: float = 0.0
+        self._battle_damage_by_map: dict[int, float] = {}
         self._battles_cleared: int = 0
+        self._battles_cleared_by_map: dict[int, int] = {}
+        self._battles_cleared_reward: float = 0.0
+        self._had_parcel: bool = False
+        self._achieved_milestones: set[str] = set()
+        self._milestone_bonus_total: float = 0.0
         self._blackout_reported: bool = False
         self._last_stall_reflect_turn: int = -100
         self._nav_failure_counts: dict[tuple[str, str], int] = {}
@@ -91,7 +97,12 @@ class ProgressWatchdog:
         self._prev_opp_hp = None
         self._prev_state_sig = None
         self._battle_damage_reward = 0.0
+        self._battle_damage_by_map.clear()
         self._battles_cleared = 0
+        self._battles_cleared_by_map.clear()
+        self._battles_cleared_reward = 0.0
+        self._achieved_milestones.clear()
+        self._milestone_bonus_total = 0.0
         self.best_score = 0.0
         self.last_score = 0.0
         self.turns_since_progress = 0
@@ -230,19 +241,41 @@ class ProgressWatchdog:
         return round(min(40.0, (effective_streak - 2) * 0.5), 2)
 
     def compute_progress_score(self, state: Any) -> float:
-        """Compute automatic progress score from RAM + exploration reward - loop penalty."""
+        """Compute automatic progress score from RAM + capped exploration + progression milestones."""
         stats = self.memory.get_visited_stats()
         dlg_count = self.memory.get_dialogue_count() if hasattr(self.memory, "get_dialogue_count") else 0
+
+        # Cap and decay per-map tile rewards so workers cannot farm infinite score on one route.
+        if hasattr(self.memory, "get_visited_tiles_per_map"):
+            tile_score = 0.0
+            for cnt in self.memory.get_visited_tiles_per_map().values():
+                first = min(cnt, 25) * 2.0
+                second = min(max(0, cnt - 25), 25) * 0.5
+                tile_score += first + second
+        else:
+            tile_score = min(stats["unique_tiles"], 50) * 2.0
+
+        visited_maps = self.memory.get_visited_maps() if hasattr(self.memory, "get_visited_maps") else set()
         score = (
-            stats["unique_tiles"] * 2.0
+            tile_score
             + stats["unique_maps"] * 150.0
-            + dlg_count * 25.0
+            + min(dlg_count, 20) * 25.0
             + self._battle_damage_reward
-            + self._battles_cleared * 20.0
+            + self._battles_cleared_reward
         )
+        max_tier = 0
         try:
-            from map_tiers import tier_bonus
-            score += tier_bonus(self.memory.get_visited_maps())
+            from map_tiers import map_tier, progression_milestone_bonus, tier_bonus
+
+            score += tier_bonus(visited_maps)
+            max_tier = max((map_tier(m) for m in visited_maps), default=0)
+            m_bonus, m_achieved = progression_milestone_bonus(
+                visited_maps, state, had_parcel=self._had_parcel
+            )
+            self._achieved_milestones |= m_achieved
+            if m_bonus > self._milestone_bonus_total:
+                self._milestone_bonus_total = m_bonus
+            score += self._milestone_bonus_total
         except Exception:
             pass
 
@@ -253,12 +286,14 @@ class ProgressWatchdog:
             party = getattr(state, "party", []) or []
             total_xp = sum(int(p.get("xp", 0)) for p in party)
             total_levels = sum(int(p.get("level", 0)) for p in party)
+            xp_cap = (max_tier + 1) * 50.0
+            xp_score = min(total_xp * 0.1, xp_cap)
 
             score += (
                 badges_count * 500.0
                 + len(party) * 200.0
                 + story_flags * 50.0
-                + total_xp * 0.5
+                + xp_score
                 + total_levels * 10.0
             )
         score = max(0.0, score - self.current_loop_penalty())
@@ -305,6 +340,7 @@ class ProgressWatchdog:
         persisted_story_flags = -1
         persisted_party_count = -1
         persisted_maps: list[int] = []
+        persisted_milestones: list[str] = []
         if meta_path.is_file():
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -314,16 +350,19 @@ class ProgressWatchdog:
                 persisted_story_flags = int(meta.get("story_flags", -1))
                 persisted_party_count = int(meta.get("party_count", -1))
                 persisted_maps = [int(m) for m in meta.get("maps", [])]
+                persisted_milestones = [str(m) for m in meta.get("milestones", [])]
             except Exception:
                 pass
 
         new_map_reached = cur_map is not None and int(cur_map) not in persisted_maps
+        new_milestone_reached = len(self._achieved_milestones) > len(persisted_milestones)
         should_save = (
             not checkpoint_path.is_file()
             or badges_count > persisted_badges
             or cur_tier > persisted_max_tier
             or story_flags > persisted_story_flags
             or party_count > persisted_party_count
+            or new_milestone_reached
             or (new_map_reached and cur_tier >= persisted_max_tier)
         )
         if not should_save:
@@ -350,6 +389,7 @@ class ProgressWatchdog:
                 "x": ov.get("x"),
                 "y": ov.get("y"),
                 "maps": all_maps,
+                "milestones": sorted(set(persisted_milestones) | self._achieved_milestones),
                 "worker_id": getattr(self.memory, "worker_id", "unknown"),
                 "updated_at": time.time(),
             }
@@ -426,13 +466,33 @@ class ProgressWatchdog:
                 else:
                     self.repeat_tile_streak += 1
 
-        # Reward dealing battle damage and cleanly finishing battles (without blackout)
+        if game_loaded:
+            bag = getattr(state, "bag", None) or {}
+            if any(
+                "parcel" in str(e.get("name") or "").lower() and int(e.get("qty", 0)) > 0
+                for e in (bag.get("key_items") or [])
+            ):
+                self._had_parcel = True
+
+        # Reward dealing battle damage and cleanly finishing battles with per-map decay & cap
         if game_loaded and in_battle and opp_hp is not None and opp_max_hp > 0:
             if self._prev_in_battle and self._prev_opp_hp is not None and opp_hp < self._prev_opp_hp:
+                bmap = int(ov["map_id"]) if ov.get("map_id") is not None else -1
+                prev_cleared = self._battles_cleared_by_map.get(bmap, 0)
+                decay = 1.0 / (1.0 + 0.5 * prev_cleared)
                 dmg_ratio = (self._prev_opp_hp - opp_hp) / float(opp_max_hp)
-                self._battle_damage_reward += round(max(1.0, dmg_ratio * 25.0), 2)
+                raw_gain = round(max(1.0, dmg_ratio * 25.0) * decay, 2)
+                cur_map_dmg = self._battle_damage_by_map.get(bmap, 0.0)
+                capped_gain = min(raw_gain, max(0.0, 60.0 - cur_map_dmg))
+                self._battle_damage_by_map[bmap] = round(cur_map_dmg + capped_gain, 2)
+                self._battle_damage_reward = round(sum(self._battle_damage_by_map.values()), 2)
         elif game_loaded and self._prev_in_battle and not in_battle and party_hp > 0:
+            bmap = int(self._prev_map_id) if self._prev_map_id is not None else -1
+            prev_cnt = self._battles_cleared_by_map.get(bmap, 0)
+            self._battles_cleared_by_map[bmap] = prev_cnt + 1
             self._battles_cleared += 1
+            clear_bonus = (20.0, 10.0, 5.0)[prev_cnt] if prev_cnt < 3 else 0.0
+            self._battles_cleared_reward = round(self._battles_cleared_reward + clear_bonus, 2)
 
         sig = (
             ui_state,
