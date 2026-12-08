@@ -149,6 +149,15 @@ class OverworldNavigator:
 
         blocked, avoid_warps, npc_coords = self._blocked_and_warps(state, start_map, px, py)
         avoid_border_edges = self._other_border_edges(start_map, target_id)
+        _ledge_dir_map = {">": "Right", "<": "Left", "^": "Up", "v": "Down"}
+        for ledge in ((getattr(state, "terrain", None) or {}).get("ledge_tiles") or []):
+            if len(ledge) >= 3:
+                lx, ly = int(ledge[0]), int(ledge[1])
+                jdir = _ledge_dir_map.get(str(ledge[2]), str(ledge[2]))
+                for dname, (dx, dy) in VALID_DIRECTIONS.items():
+                    if dname != jdir:
+                        avoid_border_edges.add((lx - dx, ly - dy, dname))
+                        avoid_border_edges.add((lx, ly, dname))
         x_lo, x_hi = int(border["x_range"][0]), int(border["x_range"][1])
         y_lo, y_hi = int(border["y_range"][0]), int(border["y_range"][1])
 

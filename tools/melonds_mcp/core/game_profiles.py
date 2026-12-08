@@ -171,6 +171,8 @@ class GameProfile:
     pokedex_seen_offset: int | None = 0x1534
     pokedex_len: int = 64
     collision_grid_addr: int | None = None
+    land_data_mgr_ptr_offset: int | None = 0x229F0
+    land_data_chunks_offset: int = 0x90
 
     @classmethod
     def from_json(cls, path: str | Path) -> GameProfile:
@@ -224,6 +226,8 @@ class GameProfile:
             "pokedex_seen_offset",
             "pokedex_len",
             "collision_grid_addr",
+            "land_data_mgr_ptr_offset",
+            "land_data_chunks_offset",
         }
         for k, v in data.items():
             if not hasattr(cls, k):

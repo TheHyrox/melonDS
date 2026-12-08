@@ -3631,6 +3631,80 @@ def test_phase5_strategic_state_and_training_readiness() -> None:
     print("[PASS] Phase 5 strategic prompt state, blacklists, adapter boundary & Milestone 1 export gate tests")
 
 
+def test_live_land_data_terrain_and_ledge_pathing() -> None:
+    import tempfile
+    from action_macros import ActionMacros
+    from library import GameLibrary
+    from memory_store import MemoryStore
+    from pokemon_pearl_ram import PearlMemoryProfile, PokemonPearlRAMReader, render_local_ascii_map
+
+    lib = GameLibrary()
+
+    # 1. Synthetic 0x803B (jump-down ledge 'v') + 0x8010 (water) decoding & A* routing around ledge wall
+    mcp = FakeMCPClient()
+    base = 0x02200000
+    prof = PearlMemoryProfile(collision_grid_addr=0x02280000)
+    mcp.write_u32(prof.base_ptr_addr, base)
+    mcp.write_u16(base + prof.map_id_offset, 343)
+    mcp.write_u16(base + prof.x_offset, 188)
+    mcp.write_u16(base + prof.y_offset, 824)
+
+    grid = bytearray(2048)
+    # Ledge wall along y=823 for x=186..190 (0x803B = 'v'), gap at x=185
+    for lx in range(186, 191):
+        struct.pack_into("<H", grid, ((823 % 32) * 32 + (lx % 32)) * 2, 0x803B)
+    # Water tile at (189, 825) (0x8010)
+    struct.pack_into("<H", grid, ((825 % 32) * 32 + (189 % 32)) * 2, 0x8010)
+    mcp.write_ram(0x02280000, bytes(grid))
+
+    reader = PokemonPearlRAMReader(mcp, library=lib, profile=prof)
+    st = reader.read_state()
+    assert [188, 823, "v"] in st.terrain["ledge_tiles"], f"0x803B must decode as ledge 'v', got {st.terrain}"
+    assert [188, 823] not in st.terrain["blocked_tiles"], "Ledge must not be duplicated in blocked_tiles"
+    assert [189, 825] in st.terrain["water_tiles"], "0x8010 must decode as water"
+    ascii_out = render_local_ascii_map(st, radius_x=4, radius_y=2)
+    assert "v" in ascii_out and "~" in ascii_out, f"Expected v and ~ in ASCII map:\n{ascii_out}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mem = MemoryStore(Path(tmp) / "mem.sqlite", worker_id="test")
+        try:
+            macros = ActionMacros(mcp, reader, mem, frame_sleep=0.0)
+            # Verify navigate_to routes West around x=185 instead of trying to step Up into (188, 823)
+            moved: list[str] = []
+
+            def _fake_move(direction: str, count: int = 1, run: bool = False, turn_num: int = 0) -> dict[str, Any]:
+                dx, dy = {"Up": (0, -1), "Down": (0, 1), "Left": (-1, 0), "Right": (1, 0)}[direction]
+                cx = struct.unpack_from("<h", mcp.ram, base - 0x02000000 + prof.x_offset)[0]
+                cy = struct.unpack_from("<h", mcp.ram, base - 0x02000000 + prof.y_offset)[0]
+                nx, ny = cx + dx, cy + dy
+                assert not (ny == 823 and 186 <= nx <= 190 and direction == "Up"), f"Stepped Up into 'v' ledge at ({nx},{ny})!"
+                mcp.write_u16(base + prof.x_offset, nx)
+                mcp.write_u16(base + prof.y_offset, ny)
+                moved.append(direction)
+                return {"steps_completed": 1, "stopped_reason": "completed"}
+
+            macros.move_steps = _fake_move  # type: ignore[method-assign]
+            nav_res = macros.navigate_to(188, 822, max_steps=15, run=True, turn_num=1)
+            assert nav_res["arrived"] is True, f"Expected arrival around ledge wall, got {nav_res}"
+            assert "Left" in moved, f"Expected detour Left around ledge, got {moved}"
+        finally:
+            mem.close()
+
+    # 2. Live 2x2 LandDataManager decoding on bootAfterStarterAndCaptureTutorialSaveState.mln (if present)
+    mln_path = Path(__file__).resolve().parents[3] / "bootAfterStarterAndCaptureTutorialSaveState.mln"
+    if mln_path.is_file():
+        mln = mln_path.read_bytes()
+        mcp2 = FakeMCPClient()
+        mcp2.ram[:] = mln[0x24 : 0x24 + 0x400000]
+        reader2 = PokemonPearlRAMReader(mcp2, library=lib, profile=PearlMemoryProfile())
+        st2 = reader2.read_state()
+        assert st2.terrain.get("blocked_tiles"), "Expected live blocked_tiles from LandDataManager"
+        assert st2.terrain.get("grass_tiles"), "Expected live grass_tiles from LandDataManager"
+        assert st2.terrain.get("ledge_tiles"), "Expected live ledge_tiles from LandDataManager"
+
+    print("[PASS] Live LandDataManager 2x2 terrain & one-way ledge pathing tests")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -3663,6 +3737,7 @@ def main() -> int:
     test_swarm_log_regression_fixes()
     test_border_pingpong_and_door_fade_fixes()
     test_phase5_strategic_state_and_training_readiness()
+    test_live_land_data_terrain_and_ledge_pathing()
     return 0
 
 

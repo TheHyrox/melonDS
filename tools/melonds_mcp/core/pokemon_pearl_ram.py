@@ -905,38 +905,79 @@ class PokemonPearlRAMReader:
             out["caught_count" if key == "caught_species" else "seen_count"] = len(species_list)
         return out
 
-    def _read_terrain_grid(self, px: int, py: int) -> dict[str, list[list[int]]]:
-        """Read 32x32 Gen 4 u16 collision/terrain chunk when `collision_grid_addr` is configured."""
-        grid_addr = getattr(self.profile, "collision_grid_addr", None)
-        if not grid_addr or not _is_valid_ds_ram_ptr(int(grid_addr)):
-            return {}
-        try:
-            raw = self._read_bytes(int(grid_addr), 2048)
-        except Exception:
-            return {}
-        chunk_x0 = (px // 32) * 32
-        chunk_y0 = (py // 32) * 32
+    def _read_terrain_grid(
+        self,
+        px: int,
+        py: int,
+        base: int | None = None,
+        radius_x: int = 28,
+        radius_y: int = 28,
+    ) -> dict[str, list[list[Any]]]:
+        """Read live 2x2 Gen 4 u16 collision/terrain chunks from LandDataManager (or static fallback)."""
+        chunk_map: dict[tuple[int, int], bytes] = {}
+        ldm_off = getattr(self.profile, "land_data_mgr_ptr_offset", None)
+        chunks_off = int(getattr(self.profile, "land_data_chunks_offset", 0x90))
+        if base is not None and ldm_off is not None:
+            try:
+                ldm_ptr = self._read_u32(base + int(ldm_off))
+                if _is_valid_ds_ram_ptr(ldm_ptr):
+                    meta_chunks = self._read_bytes_batch([
+                        (ldm_ptr + chunks_off, 16, "arm9"),
+                        (ldm_ptr + chunks_off + 0x30, 8, "arm9"),
+                    ])
+                    slots = struct.unpack("<4I", meta_chunks[0])
+                    matrix_w, matrix_h = struct.unpack("<2I", meta_chunks[1])
+                    if matrix_w == 1 and matrix_h == 1:
+                        chunk_specs = [(0, 0, slots[0])]
+                    else:
+                        cx, cy = px // 32, py // 32
+                        rx, ry = px % 32, py % 32
+                        tl_cx = cx if rx >= 16 else cx - 1
+                        tl_cy = cy if ry >= 16 else cy - 1
+                        chunk_specs = [
+                            (tl_cx + dx, tl_cy + dy, slots[dy * 2 + dx])
+                            for dy in range(2)
+                            for dx in range(2)
+                        ]
+                    valid_specs = [(ccx, ccy, ptr) for ccx, ccy, ptr in chunk_specs if _is_valid_ds_ram_ptr(ptr)]
+                    if valid_specs:
+                        raw_bufs = self._read_bytes_batch([(ptr, 2048, "arm9") for _, _, ptr in valid_specs])
+                        for (ccx, ccy, _), buf in zip(valid_specs, raw_bufs):
+                            chunk_map[(ccx, ccy)] = buf
+            except Exception:
+                chunk_map = {}
+
+        if not chunk_map:
+            grid_addr = getattr(self.profile, "collision_grid_addr", None)
+            if not grid_addr or not _is_valid_ds_ram_ptr(int(grid_addr)):
+                return {}
+            try:
+                chunk_map[(px // 32, py // 32)] = self._read_bytes(int(grid_addr), 2048)
+            except Exception:
+                return {}
+
         blocked_tiles: list[list[int]] = []
         grass_tiles: list[list[int]] = []
         water_tiles: list[list[int]] = []
-        ledge_tiles: list[list[int]] = []
-        for ry in range(32):
-            for rx in range(32):
-                wx, wy = chunk_x0 + rx, chunk_y0 + ry
-                if abs(wx - px) > 7 or abs(wy - py) > 5:
+        ledge_tiles: list[list[Any]] = []
+        for wy in range(py - radius_y, py + radius_y + 1):
+            ccy = wy // 32
+            ry = wy % 32
+            for wx in range(px - radius_x, px + radius_x + 1):
+                raw = chunk_map.get((wx // 32, ccy))
+                if raw is None:
                     continue
-                val = struct.unpack_from("<H", raw, (ry * 32 + rx) * 2)[0]
-                if val & 0x8000:
+                val = struct.unpack_from("<H", raw, (ry * 32 + (wx % 32)) * 2)[0]
+                beh = val & 0xFF
+                if 0x38 <= beh <= 0x3B:
+                    ledge_char = {0x38: ">", 0x39: "<", 0x3A: "^", 0x3B: "v"}[beh]
+                    ledge_tiles.append([wx, wy, ledge_char])
+                elif 0x10 <= beh <= 0x17:
+                    water_tiles.append([wx, wy])
+                elif val & 0x8000:
                     blocked_tiles.append([wx, wy])
-                else:
-                    beh = val & 0xFF
-                    if beh == 0x02:
-                        grass_tiles.append([wx, wy])
-                    elif 0x10 <= beh <= 0x17:
-                        water_tiles.append([wx, wy])
-                    elif 0x38 <= beh <= 0x3B:
-                        ledge_char = {0x38: ">", 0x39: "<", 0x3A: "^", 0x3B: "v"}[beh]
-                        ledge_tiles.append([wx, wy, ledge_char])
+                elif beh == 0x02:
+                    grass_tiles.append([wx, wy])
         return {
             "blocked_tiles": blocked_tiles,
             "grass_tiles": grass_tiles,
@@ -1183,7 +1224,7 @@ class PokemonPearlRAMReader:
             )
             bag = self._read_bag(base)
             pokedex = self._read_pokedex(base)
-            terrain = self._read_terrain_grid(x, y) if ui_state == "overworld" else {}
+            terrain = self._read_terrain_grid(x, y, base=base) if ui_state == "overworld" else {}
 
             return PearlGameState(
                 game_loaded=True,

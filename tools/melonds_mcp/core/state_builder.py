@@ -307,7 +307,7 @@ Before every turn, you receive:
 
 ## How to Play Efficiently (Sinnoh Region — Pokémon Pearl)
 - You are in **Sinnoh** (Twinleaf Town → Route 201 → Sandgem Town → Route 202 (north of Sandgem Town) → Jubilife City → Oreburgh). Jubilife City is beyond Route 202, north of Sandgem Town. Never invent Kanto locations like Route 22.
-- In the overworld, you receive an ASCII Local Map (`@`=You, `W`=Warp/Stairs/Door, `N`=NPC, `I`=Interactable, `#`=Blocked, `.`=Visited, `?`=Unexplored) plus exact `(x, y)` coordinates for every Warp, NPC, and Interactable!
+- In the overworld, you receive an ASCII Local Map (`@`=You, `W`=Warp/Stairs/Door, `N`=NPC, `I`=Interactable, `#`=Blocked, `~`=Water, `>`/`<`/`^`/`v`=One-Way Ledge, `g`=Tall Grass, `.`=Visited, `?`=Unexplored) plus exact `(x, y)` coordinates for every Warp, NPC, and Interactable!
 - To move to an adjacent route or town listed under `Open Road Exits`, call `go_to_connected_map(target_map_name)` (e.g. `go_to_connected_map(target_map_name="Route 202")` from Sandgem Town). NEVER enter a house door when trying to cross an open road border!
 - To enter a building, cave, or exit an interior listed under `Building Doors / Warps`, call `enter_building(building_name)`.
 - To talk to an NPC (`N`) or inspect an object (`I`), call `interact_target(x, y)`. Use `navigate_to(x, y)` to reach a specific tile on the current map.
@@ -329,7 +329,7 @@ RAM_ONLY_SYSTEM_PROMPT = """You are an autonomous AI playing a Gen 4/Gen 5 Poké
 ## RAM-Only Perception & Tools
 Before every turn, you receive:
 1. A compact RAM-to-JSON state + human-readable summary (Map ID, X/Y/Z coordinates, facing, badges, money, party HP/moves/PP/status, opponent HP, dialogue text, and UI state).
-2. In overworld (`UI: overworld`), an ASCII Local Map (`@`=You, `W`=Warp/Stairs/Door, `N`=NPC, `I`=Interactable, `#`=Blocked, `.`=Visited, `?`=Unexplored) plus exact `(x, y)` coordinates for every Warp, NPC, and Interactable.
+2. In overworld (`UI: overworld`), an ASCII Local Map (`@`=You, `W`=Warp/Stairs/Door, `N`=NPC, `I`=Interactable, `#`=Blocked, `~`=Water, `>`/`<`/`^`/`v`=One-Way Ledge, `g`=Tall Grass, `.`=Visited, `?`=Unexplored) plus exact `(x, y)` coordinates for every Warp, NPC, and Interactable.
 3. In battles (`UI: battle`), a Battle Analysis block with exact min/max % damage, OHKO/2HKO flags, speed order, switch-in scores, and recommended action.
 4. Your persistent Scratchpad (goals + last actions) and relevant Long-Term Knowledge.
 
@@ -629,9 +629,20 @@ def build_turn_prompt(
         px, py = int(state.overworld.get("x", 0)), int(state.overworld.get("y", 0))
         if hasattr(memory, "get_exploration_tiles"):
             visited, blocked = memory.get_exploration_tiles(int(cur_map), px, py, swarm=False)
+            blocked = set(blocked)
         else:
             visited = memory.get_visited_tiles(int(cur_map))
-            blocked = memory.get_blocked_tiles(int(cur_map))
+            blocked = set(memory.get_blocked_tiles(int(cur_map)))
+        terrain = getattr(state, "terrain", None) or {}
+        blocked |= {
+            (int(t[0]), int(t[1]))
+            for t in ((terrain.get("blocked_tiles") or []) + (terrain.get("water_tiles") or []))
+        }
+        _ledge_dir_map = {">": "Right", "<": "Left", "^": "Up", "v": "Down"}
+        ledge_by_pos: dict[tuple[int, int], str] = {}
+        for entry in (terrain.get("ledge_tiles") or []):
+            if len(entry) >= 3:
+                ledge_by_pos[(int(entry[0]), int(entry[1]))] = _ledge_dir_map.get(str(entry[2]), str(entry[2]))
         ascii_map = render_local_ascii_map(
             state,
             visited_tiles=visited,
@@ -640,20 +651,27 @@ def build_turn_prompt(
         lines.extend(["", "## Local Map", ascii_map])
         from fast_explorer import _find_nearest_frontier
 
+        def _adj_blocked(dname: str, dx: int, dy: int) -> bool:
+            npos = (px + dx, py + dy)
+            if npos in blocked:
+                return True
+            ldir = ledge_by_pos.get(npos)
+            return ldir is not None and ldir != dname
+
         blocked_dirs = [
             f"{d} ({px + dx},{py + dy})"
             for d, (dx, dy) in VALID_DIRECTIONS.items()
-            if (px + dx, py + dy) in blocked
+            if _adj_blocked(d, dx, dy)
         ]
         open_dirs = [
             d for d, (dx, dy) in VALID_DIRECTIONS.items()
-            if (px + dx, py + dy) not in blocked
+            if not _adj_blocked(d, dx, dy)
         ]
         if blocked_dirs:
             lines.append(f"Blocked Adjacent: {', '.join(blocked_dirs)} | Open Adjacent: {', '.join(open_dirs) or 'none'}")
-        frontier_avoid: set[tuple[int, int]] = set()
+        frontier_avoid: set[tuple[int, int]] = set(ledge_by_pos.keys())
         if int(cur_map) == 342:
-            frontier_avoid = {(x, y) for x in range(px - 30, px + 31) for y in range(864, py + 31)}
+            frontier_avoid |= {(x, y) for x in range(px - 30, px + 31) for y in range(864, py + 31)}
         frontier = _find_nearest_frontier((px, py), visited, blocked, max_radius=30, avoid=frontier_avoid)
         if frontier is not None:
             lines.append(f"Suggested Unexplored Tile: navigate_to(x={frontier[0]}, y={frontier[1]})")

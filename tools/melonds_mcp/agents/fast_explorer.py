@@ -693,9 +693,15 @@ class FastExplorerWorker:
         # Outdoor maps share world coordinates: pool tiles across map ids (see MemoryStore docs).
         if hasattr(self.memory, "get_exploration_tiles"):
             visited, blocked = self.memory.get_exploration_tiles(map_id, px, py, swarm=False)
+            blocked = set(blocked)
         else:
             visited = self.memory.get_visited_tiles(map_id)
-            blocked = self.memory.get_blocked_tiles(map_id)
+            blocked = set(self.memory.get_blocked_tiles(map_id))
+        terrain = getattr(state, "terrain", None) or {}
+        blocked |= {
+            (int(t[0]), int(t[1]))
+            for t in ((terrain.get("blocked_tiles") or []) + (terrain.get("water_tiles") or []))
+        }
         visited_maps = self.memory.get_visited_maps()
         warps = state.map_events.get("warps") or []
         warps = [w for w in warps if not self._is_banned(map_id, int(w["dest_map_id"]), turn)]
@@ -798,16 +804,24 @@ class FastExplorerWorker:
                     del self._avoid_nav_until[(amid, ax, ay)]
                 elif amid == map_id:
                     avoid_warps.add((ax, ay))
-            # Avoid wandering backward across lower-tier open borders during local BFS.
+            for ledge in (terrain.get("ledge_tiles") or []):
+                if len(ledge) >= 2:
+                    avoid_warps.add((int(ledge[0]), int(ledge[1])))
+            frontier_border_edges: set[tuple[int, int, str]] = set()
+            # Avoid wandering backward across lower-tier or banned open borders during local BFS.
             if self.library is not None:
                 cur_tier = map_tier(map_id)
                 for ob in self.library.get_open_borders(map_id):
-                    if map_tier(int(ob["target_map_id"])) < cur_tier:
+                    tid = int(ob["target_map_id"])
+                    if map_tier(tid) < cur_tier or self._is_banned(map_id, tid, turn):
+                        bdir = str(ob.get("direction") or "")
                         x_lo, x_hi = int(ob["x_range"][0]), int(ob["x_range"][1])
                         y_lo, y_hi = int(ob["y_range"][0]), int(ob["y_range"][1])
                         for bx in range(min(x_lo, x_hi), max(x_lo, x_hi) + 1):
                             for by in range(min(y_lo, y_hi), max(y_lo, y_hi) + 1):
                                 avoid_warps.add((bx, by))
+                                if bdir:
+                                    frontier_border_edges.add((bx, by, bdir))
             # Keep away from borders whose crossing is currently banned (anti ping-pong).
             for (fmap, tmap), tiles in self._crossing_targets.items():
                 if fmap == map_id and self._is_banned(fmap, tmap, turn):
@@ -843,7 +857,16 @@ class FastExplorerWorker:
                     dir_order=self._dir_order, heading=heading,
                 )
             if target is not None:
-                res = self.macros.navigate_to(target[0], target[1], max_steps=12, run=True, turn_num=turn)
+                if frontier_border_edges:
+                    try:
+                        res = self.macros.navigate_to(
+                            target[0], target[1], max_steps=12, run=True, turn_num=turn,
+                            extra_blocked_edges=frontier_border_edges,
+                        )
+                    except TypeError:
+                        res = self.macros.navigate_to(target[0], target[1], max_steps=12, run=True, turn_num=turn)
+                else:
+                    res = self.macros.navigate_to(target[0], target[1], max_steps=12, run=True, turn_num=turn)
                 action_name = "navigate_to"
                 reason = str(res.get("reason", ""))
                 outcome = f"nav({target[0]},{target[1]})->{reason}"

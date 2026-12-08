@@ -492,12 +492,15 @@ class ActionMacros:
             )
             if extra_blocked_edges:
                 blocked_edges |= extra_blocked_edges
+            _ledge_dir_map = {">": "Right", "<": "Left", "^": "Up", "v": "Down"}
             for ledge in (terrain.get("ledge_tiles") or []):
                 if len(ledge) >= 3:
-                    lx, ly, jdir = int(ledge[0]), int(ledge[1]), str(ledge[2])
+                    lx, ly = int(ledge[0]), int(ledge[1])
+                    jdir = _ledge_dir_map.get(str(ledge[2]), str(ledge[2]))
                     for dname, (dx, dy) in VALID_DIRECTIONS.items():
                         if dname != jdir:
                             blocked_edges.add((lx - dx, ly - dy, dname))
+                            blocked_edges.add((lx, ly, dname))
             all_blocked = blocked | terrain_blocked | npc_blocked | avoid_warps
             path = astar_path((cur_x, cur_y), (target_x, target_y), all_blocked, blocked_edges=blocked_edges)
             if not path and blocked:
