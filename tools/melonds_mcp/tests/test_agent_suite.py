@@ -3517,6 +3517,120 @@ def test_border_pingpong_and_door_fade_fixes() -> None:
     print("[PASS] Border ping-pong prevention & 16-poll door-fade warp verification tests")
 
 
+def test_phase5_strategic_state_and_training_readiness() -> None:
+    from export_training_data import check_milestone1_readiness, export_trajectories
+    from game_profiles import get_profile
+    from library import GameLibrary
+    from memory_store import MemoryStore
+    from pokemon_pearl_ram import PearlGameState
+    from state_builder import build_turn_prompt
+    from watchdog import ProgressWatchdog, WatchdogTick
+
+    # 1. Multi-game adapter boundary
+    p_pearl = get_profile("pearl_usa_rev5")
+    p_plat = get_profile("platinum_usa_rev0")
+    p_hg = get_profile("heartgold_usa_rev0")
+    p_blk = get_profile("black_usa_rev0")
+    assert p_pearl.region_name == "Sinnoh" and p_pearl.map_data_file == "sinnoh_maps.json"
+    assert p_plat.region_name == "Sinnoh"
+    assert p_hg.region_name == "Johto/Kanto" and p_hg.map_data_file == "johto_maps.json"
+    assert p_blk.region_name == "Unova" and p_blk.map_data_file == "unova_maps.json"
+    assert "pokeballs" in p_pearl.battle_bag_pocket_coords and p_pearl.battle_bag_use_coords == (128, 168)
+
+    # GameLibrary accepts map_file and falls back cleanly to sinnoh_maps.json when missing
+    lib_custom = GameLibrary(map_file="unova_maps.json")
+    assert lib_custom.get_map_name(418) == "Sandgem Town"
+
+    # 2. Compact strategic prompt state + last 3 actions + persisted failed_actions + verified facts
+    with tempfile.TemporaryDirectory() as td:
+        db_path = Path(td) / "mem.sqlite"
+        mem = MemoryStore(db_path, worker_id="phase5")
+        try:
+            for t in range(1, 7):
+                mem.record_action(t, "move_steps", {"direction": "Right"}, f'{{"stopped_reason":"completed","step":{t}}}')
+
+            # Platitude rejected; concrete world fact accepted
+            assert mem.add_verified_fact("reflection", "Route planning is unreliable without visual confirmation.") == 0
+            assert mem.add_verified_fact("map", "Sandgem Town North Exit (185, 832) leads to Route 202.", map_id=418) > 0
+
+            # Watchdog persists failed_actions on 2 consecutive nav failures
+            mock = FakeMCPClient()
+            wd = ProgressWatchdog(mock, mem, Path(td) / "saves", savestate_interval_sec=0.0)
+            wd.record_nav_outcome("enter_building", "House 1", False, turn=4, reason="wrong_exit")
+            wd.record_nav_outcome("enter_building", "House 1", False, turn=5, reason="wrong_exit")
+            active_fa = mem.get_active_failed_actions(current_turn=6)
+            assert len(active_fa) == 1 and active_fa[0]["target_key"] == "house 1"
+            assert mem.get_active_failed_actions(current_turn=12) == []  # expired at turn 10
+
+            # Re-record active failure for prompt test (with watchdog=None to test DB-persisted alert)
+            mem.record_failed_action("enter_building", "house 1", "wrong_exit", expires_turn=15)
+            st = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 418, "map_name": "Sandgem Town", "x": 185, "y": 845, "badges": []},
+                party=[{"slot": 1, "species_id": 390, "species": "Chimchar", "level": 7, "hp": 24, "max_hp": 24, "status": "OK", "moves": [{"name": "Scratch", "pp": 35}]}],
+                bag={
+                    "pokeballs": [{"id": 4, "name": "Poké Ball", "qty": 5}],
+                    "medicine": [{"id": 17, "name": "Potion", "qty": 2}],
+                    "key_items": [{"id": 442, "name": "Parcel", "qty": 1}],
+                },
+                story_flags_count=12,
+            )
+            tick = WatchdogTick(progress_score=500.0, score_delta=10.0, turns_since_progress=0)
+            prompt = build_turn_prompt(turn=6, state=st, tick=tick, memory=mem, library=lib_custom, watchdog=None)
+            assert "## Story Objective & Quest Flags" in prompt
+            assert "Parcel: in_bag" in prompt and "Gym 1 (Coal): pending" in prompt
+            assert "## Bag Essentials" in prompt and "Poké Balls: 5" in prompt and "Potion x2" in prompt
+            assert "Open Road Exits" in prompt and "Building Doors / Warps" in prompt
+            assert "T4:" in prompt and "T5:" in prompt and "T6:" in prompt
+            assert "T1:" not in prompt and "T2:" not in prompt and "T3:" not in prompt
+            assert "BLACKLISTED FAILED ACTIONS" in prompt and "house 1" in prompt
+
+            # 3. Milestone 1 export gate blocks stalled runs and allows cleared runs
+            mem.record_turn(
+                turn=1,
+                map_id=342,
+                x=130,
+                y=850,
+                ui_state="overworld",
+                progress_score=100.0,
+                action_name="go_to_connected_map",
+                action_args={"target_map_name": "Sandgem Town"},
+                outcome='{"arrived":true}',
+                prompt_text="TURN 1",
+                tool_calls=[{"name": "go_to_connected_map", "arguments": {"target_map_name": "Sandgem Town"}}],
+                score_delta=150.0,
+            )
+        finally:
+            mem.close()
+
+        out_jsonl = Path(td) / "train.jsonl"
+        blocked = export_trajectories(
+            db_paths=[db_path],
+            output_path=out_jsonl,
+            require_milestone1=True,
+        )
+        assert blocked.get("blocked_by_milestone1") is True and blocked["exported"] == 0
+        assert not out_jsonl.exists()
+
+        # Mark Milestone 1 complete in best_checkpoint.json -> export succeeds
+        ckpt_meta = Path(td) / "best_checkpoint.json"
+        ckpt_meta.write_text(
+            json.dumps({"badges": 1, "milestones": ["story:parcel_delivered", "story:badge_1_coal"]}),
+            encoding="utf-8",
+        )
+        assert check_milestone1_readiness([db_path])["ready"] is True
+        allowed = export_trajectories(
+            db_paths=[db_path],
+            output_path=out_jsonl,
+            require_milestone1=True,
+        )
+        assert not allowed.get("blocked_by_milestone1") and allowed["exported"] == 1
+        assert out_jsonl.is_file()
+
+    print("[PASS] Phase 5 strategic prompt state, blacklists, adapter boundary & Milestone 1 export gate tests")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -3548,6 +3662,7 @@ def main() -> int:
     test_phase4_decomposition_and_unified_client()
     test_swarm_log_regression_fixes()
     test_border_pingpong_and_door_fade_fixes()
+    test_phase5_strategic_state_and_training_readiness()
     return 0
 
 

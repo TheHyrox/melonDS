@@ -204,6 +204,16 @@ class MemoryStore:
                 speaker TEXT NOT NULL,
                 text TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS failed_actions (
+                worker_id TEXT NOT NULL,
+                action_name TEXT NOT NULL,
+                target_key TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                expires_turn INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (worker_id, action_name, target_key)
+            );
             """
         )
         now = _utc_now()
@@ -271,6 +281,86 @@ class MemoryStore:
             (json.dumps(actions, separators=(",", ":")), _utc_now(), self.worker_id),
         )
         self.conn.commit()
+
+    def record_failed_action(
+        self,
+        action_name: str,
+        target_key: str,
+        reason: str,
+        expires_turn: int,
+    ) -> None:
+        """Persist a temporary failed-action blacklist entry in SQLite."""
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO failed_actions
+                (worker_id, action_name, target_key, reason, expires_turn, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                self.worker_id,
+                str(action_name).strip(),
+                str(target_key).strip().lower(),
+                str(reason)[:200],
+                int(expires_turn),
+                _utc_now(),
+            ),
+        )
+        self.conn.commit()
+
+    def get_active_failed_actions(self, current_turn: int) -> list[dict[str, Any]]:
+        """Prune expired blacklists and return active failed-action entries for this worker."""
+        self.conn.execute(
+            "DELETE FROM failed_actions WHERE worker_id = ? AND expires_turn <= ?",
+            (self.worker_id, int(current_turn)),
+        )
+        self.conn.commit()
+        rows = self.conn.execute(
+            """
+            SELECT action_name, target_key, reason, expires_turn
+            FROM failed_actions
+            WHERE worker_id = ?
+            ORDER BY expires_turn DESC
+            """,
+            (self.worker_id,),
+        ).fetchall()
+        return [
+            {
+                "action_name": str(r["action_name"]),
+                "target_key": str(r["target_key"]),
+                "reason": str(r["reason"]),
+                "expires_turn": int(r["expires_turn"]),
+            }
+            for r in rows
+        ]
+
+    def clear_failed_action(self, action_name: str, target_key: str | None = None) -> None:
+        """Clear a persisted failed-action blacklist entry."""
+        if target_key is None:
+            self.conn.execute(
+                "DELETE FROM failed_actions WHERE worker_id = ? AND action_name = ?",
+                (self.worker_id, str(action_name).strip()),
+            )
+        else:
+            self.conn.execute(
+                "DELETE FROM failed_actions WHERE worker_id = ? AND action_name = ? AND target_key = ?",
+                (self.worker_id, str(action_name).strip(), str(target_key).strip().lower()),
+            )
+        self.conn.commit()
+
+    def add_verified_fact(
+        self,
+        topic: str,
+        fact: str,
+        map_id: int | None = None,
+        source: str = "verified",
+    ) -> int:
+        """Persist a verified world fact, rejecting platitudes or noisy chat snippets."""
+        fact_clean = fact.strip()
+        if not fact_clean or len(fact_clean) > 280:
+            return 0
+        if _is_generic_platitude(fact_clean):
+            return 0
+        return self.add_knowledge(topic=topic, fact=fact_clean, map_id=map_id, source=source)
 
     # --- Long-Term Knowledge Base ---
 

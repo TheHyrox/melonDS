@@ -125,6 +125,8 @@ class ProgressWatchdog:
         if success:
             self._nav_failure_counts.pop(key, None)
             self._nav_blacklist_until.pop(key, None)
+            if hasattr(self.memory, "clear_failed_action"):
+                self.memory.clear_failed_action(key[0], key[1])
             return None
         count = self._nav_failure_counts.get(key, 0) + 1
         self._nav_failure_counts[key] = count
@@ -132,6 +134,8 @@ class ProgressWatchdog:
             until_turn = int(turn) + 5
             why = reason or "failed twice in a row"
             self._nav_blacklist_until[key] = (until_turn, why)
+            if hasattr(self.memory, "record_failed_action"):
+                self.memory.record_failed_action(key[0], key[1], why, until_turn)
             return (
                 f"BLACKLISTED {action_name}({target_key}) for 5 turns: {why}. "
                 "Choose a different exit or Open Road Exit."
@@ -185,6 +189,8 @@ class ProgressWatchdog:
         if success:
             self._battle_failure_counts.pop(key, None)
             self._battle_blacklist.pop(key, None)
+            if hasattr(self.memory, "clear_failed_action"):
+                self.memory.clear_failed_action(key)
             return None
 
         code = str(error_code or "BATTLE_ERROR").strip()
@@ -192,6 +198,8 @@ class ProgressWatchdog:
         if code in ("NO_POKEBALLS", "TRAINER_BATTLE", "BOX_FULL", "NO_PP"):
             until_turn = int(turn) + 20
             self._battle_blacklist[key] = (until_turn, code, why)
+            if hasattr(self.memory, "record_failed_action"):
+                self.memory.record_failed_action(key, code, why, until_turn)
             return f"BLACKLISTED {key} for this battle ({code}): {why}. Choose a different battle action."
 
         count = self._battle_failure_counts.get(key, 0) + 1
@@ -199,6 +207,8 @@ class ProgressWatchdog:
         if code == "MENU_DESYNC" or count >= max(1, int(max_failures)):
             until_turn = int(turn) + 2
             self._battle_blacklist[key] = (until_turn, code, why)
+            if hasattr(self.memory, "record_failed_action"):
+                self.memory.record_failed_action(key, code, why, until_turn)
             return f"BLACKLISTED {key} for this turn ({code}): {why}. Choose a different battle action."
         return None
 

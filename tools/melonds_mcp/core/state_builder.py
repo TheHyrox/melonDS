@@ -522,6 +522,65 @@ def _record_overworld_warps(state: PearlGameState, memory: MemoryStore) -> None:
         )
 
 
+def format_bag_essentials(state: PearlGameState) -> str:
+    """Format essential Bag counts (Poké Balls, Medicine, Key Items) concisely."""
+    bag = getattr(state, "bag", None) or {}
+    parts: list[str] = []
+
+    balls = [e for e in (bag.get("pokeballs") or []) if int(e.get("qty", 0)) > 0]
+    if balls:
+        total_balls = sum(int(e.get("qty", 0)) for e in balls)
+        ball_desc = ", ".join(f"{e['name']} x{e['qty']}" for e in balls[:3])
+        parts.append(f"Poké Balls: {total_balls} ({ball_desc})")
+    else:
+        parts.append("Poké Balls: 0")
+
+    meds = [e for e in (bag.get("medicine") or []) if int(e.get("qty", 0)) > 0]
+    if meds:
+        parts.append("Medicine: " + ", ".join(f"{e['name']} x{e['qty']}" for e in meds[:4]))
+
+    keys = [e for e in (bag.get("key_items") or []) if int(e.get("qty", 0)) > 0]
+    if keys:
+        parts.append("Key Items: " + ", ".join(str(e["name"]) for e in keys[:5]))
+
+    return " | ".join(parts)
+
+
+def format_quest_flags(state: PearlGameState, memory: MemoryStore) -> str:
+    """Summarize RAM badges, story flags, and Milestone 1 quest status."""
+    ov = getattr(state, "overworld", None) or {}
+    badges = list(ov.get("badges") or [])
+    bag = getattr(state, "bag", None) or {}
+    key_names = {
+        str(e.get("name") or "").strip().lower()
+        for e in (bag.get("key_items") or [])
+        if int(e.get("qty", 0)) > 0
+    }
+    visited_maps = memory.get_visited_maps() if hasattr(memory, "get_visited_maps") else set()
+    m_flags = getattr(state, "story_milestones", None) or ov.get("story_milestones") or {}
+    if not isinstance(m_flags, dict):
+        m_flags = {}
+
+    if m_flags.get("parcel_delivered") or "town map" in key_names:
+        parcel_status = "delivered"
+    elif "parcel" in key_names:
+        parcel_status = "in_bag"
+    else:
+        parcel_status = "pending"
+
+    poketch_status = (
+        "yes"
+        if (m_flags.get("poketch_obtained") or ov.get("has_poketch") or any("pok" in k and "tch" in k for k in key_names))
+        else "no"
+    )
+    coal_status = "cleared" if (len(badges) >= 1 or any(str(b).lower() == "coal" for b in badges)) else "pending"
+    badge_txt = ", ".join(badges) if badges else "None"
+    return (
+        f"Badges ({len(badges)}): {badge_txt} | RAM Story Flags: {getattr(state, 'story_flags_count', 0)} | "
+        f"Parcel: {parcel_status} | Pokétch: {poketch_status} | Gym 1 (Coal): {coal_status} | Maps Visited: {len(visited_maps)}"
+    )
+
+
 def build_turn_prompt(
     *,
     turn: int,
@@ -539,8 +598,9 @@ def build_turn_prompt(
             sub_goal="Go to Jubilife City (beyond Route 202, north of Sandgem Town) and find your rival to give him a parcel",
         )
     cur_map = state.overworld.get("map_id") if state.game_loaded else None
-    kb_facts = memory.get_relevant_knowledge(map_id=cur_map, limit=6)
+    kb_facts = memory.get_relevant_knowledge(map_id=cur_map, limit=5)
     reflections = memory.get_recent_reflections(limit=2, actionable_only=True)
+    milestone_obj = _milestone_hint(state)
 
     lines = [
         f"=== TURN {turn} | Progress Score: {tick.progress_score} (delta {tick.score_delta:+}) | Loop Penalty: -{tick.loop_penalty} | Stuck Turns: {tick.turns_since_progress} ===",
@@ -548,6 +608,15 @@ def build_turn_prompt(
         "## RAM Summary",
         state.to_summary(),
     ]
+    if state.game_loaded:
+        lines.extend([
+            "",
+            "## Story Objective & Quest Flags",
+            f"- Objective: {milestone_obj or pad['current_goal']}",
+            f"- RAM Flags: {format_quest_flags(state, memory)}",
+        ])
+        if state.bag:
+            lines.extend(["", "## Bag Essentials", f"- {format_bag_essentials(state)}"])
     if state.game_loaded and state.battle.get("active"):
         battle_block = BattleAnalyzer(library).format_prompt_block(BattleAnalyzer(library).analyze_battle(state))
         if battle_block:
@@ -597,7 +666,7 @@ def build_turn_prompt(
         f"- Sub-Goal: {pad['sub_goal']}",
     ])
     if pad["last_actions"]:
-        recent = ", ".join(_summarize_action_entry(a) for a in pad["last_actions"][-5:])
+        recent = ", ".join(_summarize_action_entry(a) for a in pad["last_actions"][-3:])
         lines.append(f"- Recent Actions: {recent}")
 
     if kb_facts:
@@ -613,12 +682,12 @@ def build_turn_prompt(
             for lesson in r["lessons"][:2]:
                 lines.append(f"- (T{r['turn']} {r['trigger']}) {lesson}")
 
-    recent_dialogs = memory.get_dialogues(limit=4)
+    recent_dialogs = memory.get_dialogues(limit=2)
     if recent_dialogs:
         lines.append("")
         lines.append("## Recent NPC/Object Dialogues")
         for d in recent_dialogs:
-            lines.append(f"- [{d['map_name']} | {d['speaker']}]: \"{d['text'][:140]}\"")
+            lines.append(f"- [{d['map_name']} | {d['speaker']}]: \"{d['text'][:100]}\"")
 
     recent_press_a = (
         len(pad["last_actions"]) >= 4
@@ -666,6 +735,11 @@ def build_turn_prompt(
     battle_alert = watchdog.get_battle_blacklist_alert(turn) if watchdog is not None else None
     if battle_alert:
         lines.extend(["", battle_alert])
+    if hasattr(memory, "get_active_failed_actions") and not nav_alert and not battle_alert:
+        persisted_failed = memory.get_active_failed_actions(turn)
+        if persisted_failed:
+            fa_str = "; ".join(f"{f['action_name']}({f['target_key']}) [{f['reason']}]" for f in persisted_failed[:4])
+            lines.extend(["", f"[BLACKLISTED FAILED ACTIONS — DO NOT REPEAT: {fa_str}]"])
     if tick.stuck_alert:
         lines.extend(["", tick.stuck_alert])
     elif goal_coord_mismatch:

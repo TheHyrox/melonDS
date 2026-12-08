@@ -24,7 +24,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MCP_ROOT = Path(__file__).resolve().parents[1]
 TOOLS_DIR = Path(__file__).resolve().parent
-DEFAULT_ROM = REPO_ROOT / "Pokemon - Pearl Version (USA) (Rev 5).nds"
+DEFAULT_ROM = REPO_ROOT / "games" / "Pokemon - Pearl Version (USA) (Rev 5).nds"
 DEFAULT_STATE_DIR = REPO_ROOT / "reports" / "pearl_swarm"
 
 

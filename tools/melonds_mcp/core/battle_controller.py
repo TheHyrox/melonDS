@@ -327,7 +327,9 @@ def battle_use_item(
     profile = getattr(ram, "profile", None)
     menu_coords = getattr(profile, "battle_menu_coords", None) or {}
     bag_xy = menu_coords.get("BAG", {"x": 45, "y": 160})
-    pocket_xy = _POCKET_COORDS.get(pocket, (64, 56))
+    pocket_coords = getattr(profile, "battle_bag_pocket_coords", None) or _POCKET_COORDS
+    use_xy = getattr(profile, "battle_bag_use_coords", None) or _BAG_USE_BUTTON_XY
+    pocket_xy = pocket_coords.get(pocket, (64, 56))
     page = item_idx // 6
     slot_in_page = item_idx % 6
     slot_xy = _ITEM_SLOT_COORDS[slot_in_page]
@@ -357,7 +359,7 @@ def battle_use_item(
             macros._sleep_frames(8)
         macros.tap_screen(slot_xy[0], slot_xy[1], hold_frames=6)
         macros._sleep_frames(8)
-        macros.tap_screen(_BAG_USE_BUTTON_XY[0], _BAG_USE_BUTTON_XY[1], hold_frames=6)
+        macros.tap_screen(int(use_xy[0]), int(use_xy[1]), hold_frames=6)
         macros._sleep_frames(8)
 
         if pocket == "medicine" or target_slot is not None:

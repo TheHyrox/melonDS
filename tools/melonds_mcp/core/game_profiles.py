@@ -87,6 +87,16 @@ DEFAULT_PARTY_SWITCH_COORDS: tuple[tuple[int, int], ...] = (
     (192, 144),
 )
 
+DEFAULT_BATTLE_BAG_POCKET_COORDS: dict[str, tuple[int, int]] = {
+    "medicine": (64, 56),
+    "status": (192, 56),
+    "battle_items": (64, 128),
+    "pokeballs": (192, 128),
+    "items": (64, 128),
+}
+
+DEFAULT_BATTLE_BAG_USE_COORDS: tuple[int, int] = (128, 168)
+
 
 @dataclass
 class GameProfile:
@@ -102,12 +112,18 @@ class GameProfile:
     notes: str = "Calibrated on Pokémon - Pearl Version (USA) (Rev 5)."
 
     party_struct_size: int = 236
+    region_name: str = "Sinnoh"
+    map_data_file: str = "sinnoh_maps.json"
     badge_names: tuple[str, ...] = SINNOH_BADGES
     battle_menu_coords: dict[str, dict[str, int]] = field(
         default_factory=lambda: {k: dict(v) for k, v in GEN4_BATTLE_MENU_COORDS.items()}
     )
     move_slot_coords: tuple[tuple[int, int], ...] = DEFAULT_MOVE_SLOT_COORDS
     party_switch_coords: tuple[tuple[int, int], ...] = DEFAULT_PARTY_SWITCH_COORDS
+    battle_bag_pocket_coords: dict[str, tuple[int, int]] = field(
+        default_factory=lambda: dict(DEFAULT_BATTLE_BAG_POCKET_COORDS)
+    )
+    battle_bag_use_coords: tuple[int, int] = DEFAULT_BATTLE_BAG_USE_COORDS
 
     # RAM base pointer & relative offsets (defaults match pearl_usa_rev5)
     base_ptr_addr: int = 0x02106FC0
@@ -218,6 +234,10 @@ class GameProfile:
                 base_kwargs[k] = tuple(v)
             elif k in ("move_slot_coords", "party_switch_coords"):
                 base_kwargs[k] = tuple((int(pair[0]), int(pair[1])) for pair in v)
+            elif k == "battle_bag_use_coords":
+                base_kwargs[k] = (int(v[0]), int(v[1]))
+            elif k == "battle_bag_pocket_coords":
+                base_kwargs[k] = {str(p): (int(pair[0]), int(pair[1])) for p, pair in v.items()}
             elif k == "battle_menu_coords":
                 base_kwargs[k] = {
                     str(btn): {"x": int(coords["x"]), "y": int(coords["y"])}
@@ -305,6 +325,8 @@ GAME_PROFILES: dict[str, GameProfile] = {
         game_code="IPKE",
         revision=0,
         verified=False,
+        region_name="Johto/Kanto",
+        map_data_file="johto_maps.json",
         badge_names=JOHTO_KANTO_BADGES,
         base_ptr_addr=0x02111880,
         notes="Unverified placeholder for HeartGold USA Rev 0 (16 Johto/Kanto badges).",
@@ -317,6 +339,8 @@ GAME_PROFILES: dict[str, GameProfile] = {
         game_code="IPGE",
         revision=0,
         verified=False,
+        region_name="Johto/Kanto",
+        map_data_file="johto_maps.json",
         badge_names=JOHTO_KANTO_BADGES,
         base_ptr_addr=0x02111880,
         notes="Unverified placeholder for SoulSilver USA Rev 0 (16 Johto/Kanto badges).",
@@ -329,6 +353,8 @@ GAME_PROFILES: dict[str, GameProfile] = {
         game_code="IRBO",
         revision=0,
         verified=False,
+        region_name="Unova",
+        map_data_file="unova_maps.json",
         party_struct_size=220,
         badge_names=UNOVA_BADGES,
         battle_menu_coords={k: dict(v) for k, v in GEN5_BATTLE_MENU_COORDS.items()},
@@ -343,6 +369,8 @@ GAME_PROFILES: dict[str, GameProfile] = {
         game_code="IRAO",
         revision=0,
         verified=False,
+        region_name="Unova",
+        map_data_file="unova_maps.json",
         party_struct_size=220,
         badge_names=UNOVA_BADGES,
         battle_menu_coords={k: dict(v) for k, v in GEN5_BATTLE_MENU_COORDS.items()},
@@ -357,6 +385,8 @@ GAME_PROFILES: dict[str, GameProfile] = {
         game_code="IREO",
         revision=0,
         verified=False,
+        region_name="Unova",
+        map_data_file="unova_maps.json",
         party_struct_size=220,
         badge_names=UNOVA_BADGES,
         battle_menu_coords={k: dict(v) for k, v in GEN5_BATTLE_MENU_COORDS.items()},
@@ -371,6 +401,8 @@ GAME_PROFILES: dict[str, GameProfile] = {
         game_code="IRDO",
         revision=0,
         verified=False,
+        region_name="Unova",
+        map_data_file="unova_maps.json",
         party_struct_size=220,
         badge_names=UNOVA_BADGES,
         battle_menu_coords={k: dict(v) for k, v in GEN5_BATTLE_MENU_COORDS.items()},

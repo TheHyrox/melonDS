@@ -162,6 +162,74 @@ def _is_pure_press_a(tool_calls: list[dict[str, Any]]) -> bool:
     return list(btns) == ["A"]
 
 
+def check_milestone1_readiness(
+    db_paths: list[str | Path],
+    checkpoint_paths: list[str | Path] | None = None,
+) -> dict[str, Any]:
+    """Verify Milestone 1 (Parcel delivered + Gym 1 Coal Badge) before fine-tuning export."""
+    parcel_delivered = False
+    gym1_cleared = False
+
+    candidates: list[Path] = []
+    for cp in (checkpoint_paths or []):
+        candidates.append(Path(cp))
+    for db_p in db_paths:
+        p = Path(db_p)
+        candidates.append(p.with_name("best_checkpoint.json"))
+        candidates.append(p.parent / "saves" / "best_checkpoint.json")
+
+    for meta_path in candidates:
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        milestones = {str(m).strip().lower() for m in (meta.get("milestones") or [])}
+        if "story:parcel_delivered" in milestones:
+            parcel_delivered = True
+        if "story:badge_1_coal" in milestones or int(meta.get("badges", 0)) >= 1:
+            gym1_cleared = True
+
+    if not (parcel_delivered and gym1_cleared):
+        for db_p in db_paths:
+            p = Path(db_p)
+            if not p.is_file():
+                continue
+            conn = sqlite3.connect(str(p))
+            try:
+                has_k = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='knowledge'"
+                ).fetchone()
+                if has_k:
+                    rows = conn.execute("SELECT topic, fact FROM knowledge").fetchall()
+                    for topic, fact in rows:
+                        low = f"{topic} {fact}".lower()
+                        if "parcel" in low and "deliver" in low:
+                            parcel_delivered = True
+                        if "coal badge" in low or ("roark" in low and "beat" in low):
+                            gym1_cleared = True
+            except Exception:
+                pass
+            finally:
+                conn.close()
+
+    missing: list[str] = []
+    if not parcel_delivered:
+        missing.append("parcel_delivered")
+    if not gym1_cleared:
+        missing.append("gym1_coal_badge")
+
+    ready = parcel_delivered and gym1_cleared
+    return {
+        "ready": ready,
+        "parcel_delivered": parcel_delivered,
+        "gym1_cleared": gym1_cleared,
+        "missing": missing,
+        "reason": "milestone1_cleared" if ready else f"milestone1_incomplete:{','.join(missing)}",
+    }
+
+
 def export_trajectories(
     *,
     db_paths: list[str | Path],
@@ -173,10 +241,22 @@ def export_trajectories(
     system_prompt_mode: str = "ram_only",
     lookahead_k: int = 5,
     max_press_a_ratio: float = 0.05,
-) -> dict[str, int]:
+    require_milestone1: bool = False,
+    checkpoint_paths: list[str | Path] | None = None,
+) -> dict[str, Any]:
     """Read turns from one or more SQLite DBs, filter, deduplicate, and write JSONL."""
     if fmt not in ("chatml", "sharegpt"):
         raise ValueError(f"Unsupported format {fmt!r}; expected 'chatml' or 'sharegpt'.")
+
+    if require_milestone1:
+        readiness = check_milestone1_readiness(db_paths, checkpoint_paths=checkpoint_paths)
+        if not readiness["ready"]:
+            return {
+                "total_rows": 0,
+                "exported": 0,
+                "blocked_by_milestone1": True,
+                "milestone1": readiness,
+            }
 
     sys_prompt = RAM_ONLY_SYSTEM_PROMPT if system_prompt_mode == "ram_only" else BASE_SYSTEM_PROMPT
     out_file = Path(output_path)
@@ -374,6 +454,11 @@ def main() -> int:
     parser.add_argument("--require-prompt", action="store_true", help="Skip legacy rows missing full prompt_text.")
     parser.add_argument("--system-prompt-mode", choices=["ram_only", "default"], default="ram_only")
     parser.add_argument("--emit-colab-config", help="Optional directory to write train_qwen14b_qlora.py + Modelfile.")
+    parser.add_argument(
+        "--force-export",
+        action="store_true",
+        help="Bypass the Milestone 1 gate (Parcel delivered + Gym 1 Coal Badge).",
+    )
     args = parser.parse_args()
 
     stats = export_trajectories(
@@ -384,8 +469,11 @@ def main() -> int:
         include_zero_delta_good=not (args.no_zero_delta_good or args.strict_progress),
         require_prompt=args.require_prompt,
         system_prompt_mode=args.system_prompt_mode,
+        require_milestone1=not args.force_export,
     )
     print(json.dumps({"output": args.output, **stats}, indent=2))
+    if stats.get("blocked_by_milestone1"):
+        return 2
     if args.emit_colab_config:
         tp, mp = emit_colab_bundle(args.emit_colab_config)
         print(f"Wrote Colab training bundle: {tp}, {mp}")

@@ -27,6 +27,7 @@ class GameLibrary:
         self,
         data_dir: str | Path | None = None,
         memory_store: Any | None = None,
+        map_file: str = "sinnoh_maps.json",
     ) -> None:
         self.data_dir = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
         self.memory_store = memory_store
@@ -48,7 +49,10 @@ class GameLibrary:
             v["name"].lower(): v for v in self.moves_by_id.values()
         }
 
-        raw_maps_doc = json.loads((self.data_dir / "sinnoh_maps.json").read_text(encoding="utf-8"))
+        map_path = self.data_dir / map_file
+        if not map_path.is_file():
+            map_path = self.data_dir / "sinnoh_maps.json"
+        raw_maps_doc = json.loads(map_path.read_text(encoding="utf-8"))
         if isinstance(raw_maps_doc, dict) and "maps" in raw_maps_doc and isinstance(raw_maps_doc["maps"], dict):
             raw_maps = raw_maps_doc["maps"]
             raw_graph = raw_maps_doc.get("graph") or {}
