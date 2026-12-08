@@ -174,7 +174,7 @@ def _record_tool_side_effects(
         if bl_warn:
             res["warning"] = bl_warn
 
-    if tname in ("go_to_connected_map", "enter_building", "enter_warp", "navigate_to"):
+    if tname in ("go_to_connected_map", "enter_building", "enter_warp", "navigate_to", "interact_target"):
         if tname == "go_to_connected_map":
             nav_ok = bool(res.get("arrived"))
             nav_key = str(targs.get("target_map_name") or "")
@@ -183,6 +183,9 @@ def _record_tool_side_effects(
             nav_key = str(targs.get("building_name") or "")
         elif tname == "enter_warp":
             nav_ok = bool(res.get("warped"))
+            nav_key = f"{targs.get('x')},{targs.get('y')}"
+        elif tname == "interact_target":
+            nav_ok = bool(res.get("interacted"))
             nav_key = f"{targs.get('x')},{targs.get('y')}"
         else:
             nav_ok = bool(res.get("arrived"))
@@ -201,6 +204,29 @@ def _record_tool_side_effects(
             )
             if bl_warn:
                 res["warning"] = bl_warn
+
+    if tname == "enter_building" and bool(res.get("entered")):
+        from_id = res.get("from_map_id")
+        to_id = res.get("to_map_id")
+        if from_id is not None and to_id is not None:
+            pair = {int(from_id), int(to_id)}
+            recent_building_hits = 0
+            for a in memory.get_scratchpad().get("last_actions", [])[-12:]:
+                if a.get("action") == "enter_building" and '"entered":true' in str(a.get("outcome", "")):
+                    out_s = str(a.get("outcome", ""))
+                    if f'"from_map_id":{from_id}' in out_s or f'"from_map_id":{to_id}' in out_s:
+                        if f'"to_map_id":{to_id}' in out_s or f'"to_map_id":{from_id}' in out_s:
+                            recent_building_hits += 1
+            if recent_building_hits >= 2:
+                b_keys = {str(targs.get("building_name") or "").strip(), str(res.get("building_name") or "").strip()}
+                for bk in b_keys:
+                    if bk:
+                        watchdog.record_nav_outcome("enter_building", bk, False, turn, reason="building_ping_pong")
+                        watchdog.record_nav_outcome("enter_building", bk, False, turn, reason="building_ping_pong")
+                res["warning"] = (
+                    f"PING-PONG: you keep entering/exiting between Map {sorted(pair)[0]} and Map {sorted(pair)[1]}. "
+                    "Do NOT use enter_building to go back; explore this map or take an Open Road Exit instead."
+                )
 
     if (
         tname in ("move_steps", "explore_direction", "navigate_to")

@@ -199,6 +199,9 @@ class FastExplorerWorker:
         self._overworld_blocked_streak: int = 0
         self._last_overworld_pos: tuple[int, int, int] | None = None
         self._last_npc_talked: tuple[int, int, int] | None = None
+        self._last_border_attempted: tuple[int, int, int] | None = None
+        self._last_nav_target: tuple[int, int, int, int] | None = None
+        self._border_fail_counts: dict[tuple[int, int], int] = {}
         self._heading: tuple[int, int] = VALID_DIRECTIONS[self._dir_order[0]]
         # Cycle detection: recent per-turn map ids, banned (from_map, to_map) transitions and the
         # frontier targets that triggered each crossing (so nav can steer clear of banned borders).
@@ -530,6 +533,27 @@ class FastExplorerWorker:
             return True, f"talk_npc(#{nid}@{nx},{ny})"
         return False, ""
 
+    def _ban_recent_lock_triggers(self, turn: int) -> None:
+        """Cooldown/ban the NPC, border, or nav tile that preceded a rollback trap."""
+        if self._last_npc_talked is not None:
+            npc_map, npc_id, npc_turn = self._last_npc_talked
+            if (turn - npc_turn) <= 40:
+                self._npc_cooldown_until[(npc_map, npc_id)] = turn + 600
+            self._last_npc_talked = None
+        if self._last_border_attempted is not None:
+            bmap, btid, bturn = self._last_border_attempted
+            if (turn - bturn) <= 40:
+                self._failed_borders_until[(bmap, btid)] = turn + 120
+                self._banned_transition_until[(bmap, btid)] = turn + 120
+            self._last_border_attempted = None
+        if self._last_nav_target is not None:
+            nmap, nx, ny, nturn = self._last_nav_target
+            if (turn - nturn) <= 40:
+                for ox in (-1, 0, 1):
+                    for oy in (-1, 0, 1):
+                        self._avoid_nav_until[(nmap, nx + ox, ny + oy)] = turn + 120
+            self._last_nav_target = None
+
     def _reset_battle_state(self) -> None:
         self._battle_turns = 0
         self._battle_stagnant_turns = 0
@@ -639,6 +663,7 @@ class FastExplorerWorker:
 
         res = self.navigator.go_to_connected_map(str(target_id), max_steps=48, turn_num=turn)
         if res.get("arrived"):
+            self._border_fail_counts.pop((map_id, target_id), None)
             to_id = int(res.get("to_map_id") or target_id)
             self._record_border_transition(
                 state,
@@ -653,10 +678,13 @@ class FastExplorerWorker:
 
         reason = str(res.get("reason") or "border_failed")
         steps_taken = int(res.get("steps_taken", 0))
-        if not reason.startswith("ui_changed:") and not (
-            reason == "max_steps_reached_without_border_crossing" and steps_taken > 0
-        ):
-            self._failed_borders_until[(map_id, target_id)] = turn + 8
+        if reason.startswith("ui_changed:"):
+            self._last_border_attempted = (map_id, target_id, turn)
+        elif not (reason == "max_steps_reached_without_border_crossing" and steps_taken > 0):
+            cnt = self._border_fail_counts.get((map_id, target_id), 0) + 1
+            self._border_fail_counts[(map_id, target_id)] = cnt
+            cooldown = min(120, 15 * (2 ** min(3, cnt - 1)))
+            self._failed_borders_until[(map_id, target_id)] = turn + cooldown
         if steps_taken > 0 or reason.startswith("ui_changed:"):
             return True, "go_to_connected_map", f"border({map_id}->{target_id})->{reason}"
         return False, "", ""
@@ -682,9 +710,12 @@ class FastExplorerWorker:
             )
             if rb is not None:
                 self._overworld_blocked_streak = 0
+                self._locked_turns = 0
+                self._ban_recent_lock_triggers(turn)
                 return "load_state", rb
         if self._overworld_blocked_streak >= 6 and (self._overworld_blocked_streak % 6) == 0:
-            self.macros.press_sequence(["B", "B"], hold_frames=4, delay_frames=6)
+            seq = ["B", "B"] if (self._overworld_blocked_streak % 12) == 6 else ["A", "A"]
+            self.macros.press_sequence(seq, hold_frames=4, delay_frames=6)
             if self._last_npc_talked is not None:
                 npc_map, npc_id, npc_turn = self._last_npc_talked
                 if (turn - npc_turn) <= 20:
@@ -892,6 +923,8 @@ class FastExplorerWorker:
                         lims = self._oob_limits.setdefault(map_id, [])
                         if lim not in lims:
                             lims.append(lim)
+                if reason == "ui_changed:cutscene_or_locked":
+                    self._last_nav_target = (map_id, target[0], target[1], turn)
                 if (
                     reason in ("target_out_of_map_range", "ui_changed:cutscene_or_locked", "no_path_found", "too_many_obstacles")
                     or (reason == "max_steps_reached" and int(res.get("steps_taken", 0)) == 0)
@@ -1015,11 +1048,8 @@ class FastExplorerWorker:
                 )
             if rb is not None:
                 self._locked_turns = 0
-                if self._last_npc_talked is not None:
-                    npc_map, npc_id, npc_turn = self._last_npc_talked
-                    if (turn - npc_turn) <= 40:
-                        self._npc_cooldown_until[(npc_map, npc_id)] = turn + 600
-                    self._last_npc_talked = None
+                self._overworld_blocked_streak = 0
+                self._ban_recent_lock_triggers(turn)
                 outcome = rb
                 action_name = "load_state"
             else:

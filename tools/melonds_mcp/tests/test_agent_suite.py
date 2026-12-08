@@ -3705,6 +3705,77 @@ def test_live_land_data_terrain_and_ledge_pathing() -> None:
     print("[PASS] Live LandDataManager 2x2 terrain & one-way ledge pathing tests")
 
 
+def test_building_pingpong_interact_blacklist_and_lock_ban() -> None:
+    from types import SimpleNamespace
+    from agents.play_agent import _record_tool_side_effects
+    from agents.fast_explorer import FastExplorerWorker
+    from core.navigator import resolve_overworld_stuck_call
+    from core.watchdog import ProgressWatchdog
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        mem = MemoryStore(tmp_path / "mem.sqlite", worker_id="vlm-0")
+        lib = GameLibrary()
+        mcp = FakeMCPClient()
+        ram = PokemonPearlRAMReader(mcp, library=lib, profile=PearlMemoryProfile())
+        wd = ProgressWatchdog(mcp, mem, savestate_dir=tmp_path)
+
+        state = SimpleNamespace(
+            game_loaded=True,
+            ui_state="overworld",
+            overworld={"map_id": 422, "map_name": "Rowan's Lab", "x": 7, "y": 14},
+            map_events={"warps": [{"x": 7, "y": 15, "dest_map_id": 418, "dest_map_name": "Sandgem Town"}]},
+        )
+
+        # 1. interact_target(7, 15) failing twice with no_adjacent_tile blacklists it.
+        for t in (1, 2):
+            res = {"interacted": False, "target": {"x": 7, "y": 15}, "reason": "no_adjacent_tile"}
+            _record_tool_side_effects(
+                tname="interact_target", targs={"x": 7, "y": 15}, res=res,
+                turn=t, state=state, ram_reader=ram, memory=mem, watchdog=wd,
+            )
+        assert wd.is_nav_blacklisted("interact_target", "7,15", turn=3)
+        rw_name, rw_args, _ = resolve_overworld_stuck_call(
+            "interact_target", {"x": 7, "y": 15},
+            state=state, memory=mem, watchdog=wd, mcp=mcp, turn=3,
+        )
+        assert rw_name != "interact_target", f"Expected blacklisted interact_target to be rewritten, got {rw_name}"
+
+        # 2. enter_building ping-pong (418 <-> 422) blacklists enter_building.
+        mem.record_action(10, "enter_building", {"building_name": "Professor Rowan's Lab"},
+                          '{"entered":true,"from_map_id":418,"to_map_id":422}')
+        mem.record_action(11, "enter_building", {"building_name": "exit"},
+                          '{"entered":true,"from_map_id":422,"to_map_id":418}')
+        res_eb = {
+            "entered": True, "building_name": "Professor Rowan's Lab",
+            "from_map_id": 418, "to_map_id": 422, "reason": "entered",
+        }
+        _record_tool_side_effects(
+            tname="enter_building", targs={"building_name": "Professor Rowan's Lab"}, res=res_eb,
+            turn=12, state=state, ram_reader=ram, memory=mem, watchdog=wd,
+        )
+        assert "PING-PONG" in str(res_eb.get("warning", ""))
+        assert wd.is_nav_blacklisted("enter_building", "Professor Rowan's Lab", turn=13)
+        rw_eb, _, _ = resolve_overworld_stuck_call(
+            "enter_building", {"building_name": "Professor Rowan's Lab"},
+            state=state, memory=mem, watchdog=wd, mcp=mcp, turn=13,
+        )
+        assert rw_eb != "enter_building", f"Expected blacklisted enter_building to be rewritten, got {rw_eb}"
+
+        # 3. FastExplorerWorker._ban_recent_lock_triggers bans border & 3x3 nav neighborhood.
+        macros = ActionMacros(mcp, ram, mem)
+        worker = FastExplorerWorker(mcp, ram, macros, lib, mem, wd, rng_seed=42)
+        worker._last_border_attempted = (343, 3, 50)
+        worker._last_nav_target = (343, 166, 813, 52)
+        worker._ban_recent_lock_triggers(60)
+        assert worker._failed_borders_until.get((343, 3), 0) > 60
+        assert worker._banned_transition_until.get((343, 3), 0) > 60
+        assert worker._avoid_nav_until.get((343, 166, 813), 0) > 60
+        assert worker._avoid_nav_until.get((343, 165, 812), 0) > 60
+
+    print("[PASS] Building ping-pong, interact_target blacklist & lock trigger ban tests")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -3738,6 +3809,7 @@ def main() -> int:
     test_border_pingpong_and_door_fade_fixes()
     test_phase5_strategic_state_and_training_readiness()
     test_live_land_data_terrain_and_ledge_pathing()
+    test_building_pingpong_interact_blacklist_and_lock_ban()
     return 0
 
 

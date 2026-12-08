@@ -574,6 +574,29 @@ def resolve_overworld_stuck_call(
     if not getattr(state, "game_loaded", False) or getattr(state, "ui_state", "") != "overworld":
         return tname, targs, None
 
+    if tname in ("go_to_connected_map", "enter_building", "enter_warp", "navigate_to", "interact_target"):
+        if tname == "go_to_connected_map":
+            nav_key = str(targs.get("target_map_name") or "")
+        elif tname == "enter_building":
+            nav_key = str(targs.get("building_name") or "")
+        else:
+            nav_key = f"{targs.get('x')},{targs.get('y')}"
+        blacklisted = hasattr(watchdog, "is_nav_blacklisted") and watchdog.is_nav_blacklisted(tname, nav_key, turn)
+        if not blacklisted and tname == "interact_target":
+            try:
+                tx, ty = int(targs.get("x")), int(targs.get("y"))
+                warps = state.map_events.get("warps") or []
+                if any((int(w["x"]), int(w["y"])) == (tx, ty) for w in warps):
+                    blacklisted = True
+            except (TypeError, ValueError):
+                pass
+        if blacklisted:
+            fb = find_frontier_fallback(state, memory, max_radius=24)
+            if fb is not None:
+                return fb["name"], fb["arguments"], None
+            esc_dir = ("Left", "Up", "Right", "Down")[turn % 4]
+            return "explore_direction", {"direction": esc_dir, "max_steps": 16, "run": True}, None
+
     if tname == "explore_direction":
         req_dir = str(targs.get("direction", "")).strip().capitalize()
         recent_dirs = [
