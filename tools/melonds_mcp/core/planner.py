@@ -44,6 +44,7 @@ from state_builder import (
     RAM_ONLY_SYSTEM_PROMPT,
     _is_poisoned_goal,
     _milestone_hint,
+    get_active_tools,
 )
 from town_macros import buy_items_at_mart, heal_at_pokemon_center, use_field_hm
 from watchdog import ProgressWatchdog
@@ -590,7 +591,7 @@ def decide_turn_actions(
     branch_n: int = 1,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], str, bool, float, dict[str, Any]]:
     """Select tool calls for a turn via unified LLM client + hard-filtered tools."""
-    available_tools = filter_battle_tools(AGENT_TOOLS, state, watchdog=watchdog, turn=turn)
+    available_tools = get_active_tools(state, tools=AGENT_TOOLS, watchdog=watchdog, turn=turn)
     if native_tools:
         sys_content = BASE_SYSTEM_PROMPT if use_screenshot else RAM_ONLY_SYSTEM_PROMPT
     else:

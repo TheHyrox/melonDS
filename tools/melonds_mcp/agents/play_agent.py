@@ -50,6 +50,7 @@ from state_builder import (  # noqa: E402, F401
     _is_poisoned_goal,
     _record_overworld_warps,
     build_turn_prompt,
+    get_active_tools,
 )
 from watchdog import ProgressWatchdog  # noqa: E402
 
@@ -370,7 +371,7 @@ def run_single_turn(
         )
 
     user_prompt = build_turn_prompt(
-        turn=turn, state=state, tick=tick, memory=memory, library=library, watchdog=watchdog
+        turn=turn, state=state, tick=tick, memory=memory, library=library, watchdog=watchdog, ram_only=not use_screenshot
     )
     shot_b64 = _capture_screenshot_b64(mcp, screenshot_max_width) if (use_screenshot or vis_html_path) else None
 

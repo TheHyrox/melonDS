@@ -13,7 +13,7 @@ import re
 from typing import Any
 
 from action_macros import VALID_DIRECTIONS, ActionMacros
-from battle_controller import can_capture_pokemon
+from battle_controller import can_capture_pokemon, filter_battle_tools
 from battle_engine import BattleAnalyzer
 from library import GameLibrary
 from map_tiers import map_tier
@@ -292,6 +292,71 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+_INTRO_ONLY_TOOLS: frozenset[str] = frozenset({"type_name", "choose_starter"})
+_BATTLE_ONLY_TOOLS: frozenset[str] = frozenset({
+    "analyze_battle",
+    "battle_move",
+    "battle_run",
+    "battle_use_item",
+    "switch_pokemon",
+    "throw_pokeball",
+    "decide_move_learn",
+})
+_OVERWORLD_ONLY_TOOLS: frozenset[str] = frozenset({
+    "go_to_connected_map",
+    "enter_building",
+    "interact_target",
+    "navigate_to",
+    "heal_at_pokemon_center",
+    "buy_items_at_mart",
+    "use_field_hm",
+})
+
+
+def get_active_tools(
+    state: PearlGameState | Any,
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    watchdog: ProgressWatchdog | None = None,
+    turn: int = 0,
+) -> list[dict[str, Any]]:
+    """Filter AGENT_TOOLS by game phase (intro/overworld/battle/dialogue) and battle legality."""
+    base_tools = list(tools if tools is not None else AGENT_TOOLS)
+    candidates = filter_battle_tools(base_tools, state, watchdog=watchdog, turn=turn)
+
+    game_loaded = bool(getattr(state, "game_loaded", False))
+    ui_state = str(getattr(state, "ui_state", "") or "")
+    battle = getattr(state, "battle", None) or {}
+    in_battle = game_loaded and (bool(battle.get("active")) or ui_state == "battle")
+    has_starter = bool(getattr(state, "party", None))
+    in_overworld = game_loaded and not in_battle and ui_state == "overworld"
+    in_dialogue = (not in_battle) and ui_state in ("dialogue", "cutscene_or_locked", "title_or_intro")
+    capture_ok = can_capture_pokemon(state)[0]
+    dlg_low = str(getattr(state, "dialogue_text", "") or "").lower()
+    allow_move_learn_in_dlg = "learn" in dlg_low or "forget" in dlg_low
+
+    filtered: list[dict[str, Any]] = []
+    for tool in candidates:
+        name = str(tool.get("name", ""))
+        if name == "throw_pokeball" and not capture_ok:
+            continue
+        if (has_starter or in_battle) and name in _INTRO_ONLY_TOOLS:
+            continue
+        if in_battle:
+            if name in _OVERWORLD_ONLY_TOOLS:
+                continue
+        elif in_overworld:
+            if name in _BATTLE_ONLY_TOOLS:
+                continue
+        elif in_dialogue:
+            if name in _OVERWORLD_ONLY_TOOLS:
+                continue
+            if name in _BATTLE_ONLY_TOOLS and not (name == "decide_move_learn" and allow_move_learn_in_dlg):
+                continue
+        filtered.append(tool)
+    return filtered
+
+
 BASE_SYSTEM_PROMPT = """You are an autonomous AI playing "Pokémon Pearl Version (USA)" on Nintendo DS via melonDS.
 
 ## Basic DS Controls You Know
@@ -358,11 +423,54 @@ SINNOH_MILESTONES: list[tuple[int, tuple[str, ...], str, tuple[str, ...]]] = [
 ]
 
 
+def _get_quest_statuses(state: PearlGameState | Any) -> tuple[str, str]:
+    """Return `(parcel_status, poketch_status)` derived from RAM flags and bag key items."""
+    ov = getattr(state, "overworld", None) or {}
+    bag = getattr(state, "bag", None) or {}
+    key_names = {
+        str(e.get("name") or "").strip().lower()
+        for e in (bag.get("key_items") or [])
+        if int(e.get("qty", 0)) > 0
+    }
+    m_flags = getattr(state, "story_milestones", None) or ov.get("story_milestones") or {}
+    if not isinstance(m_flags, dict):
+        m_flags = {}
+
+    if m_flags.get("parcel_delivered") or "town map" in key_names:
+        parcel_status = "delivered"
+    elif "parcel" in key_names:
+        parcel_status = "in_bag"
+    else:
+        parcel_status = "pending"
+
+    poketch_status = (
+        "yes"
+        if (m_flags.get("poketch_obtained") or ov.get("has_poketch") or any("pok" in k and "tch" in k for k in key_names))
+        else "no"
+    )
+    return parcel_status, poketch_status
+
+
 def _milestone_hint(state: PearlGameState | None) -> str | None:
     if state is None or not state.game_loaded:
         return None
     badges = len(state.overworld.get("badges") or [])
     mname = str(state.overworld.get("map_name") or "")
+    if badges == 0 and any(
+        mname.startswith(p) for p in ("Jubilife City", "Jubilife TV", "Trainers' School", "Pokétch Co.")
+    ):
+        parcel_status, poketch_status = _get_quest_statuses(state)
+        if parcel_status != "delivered":
+            return (
+                "Deliver the Parcel to your rival inside the Trainers' School in Jubilife City "
+                "(then get the Pokétch and head EAST to Route 203)."
+            )
+        if poketch_status != "yes":
+            return (
+                "Parcel delivered! Find the 3 Pokétch Clowns in Jubilife City to get the Pokétch, "
+                "then head EAST (Right) to Route 203 -> Oreburgh Gate -> Oreburgh City."
+            )
+        return "Head EAST (Right) from Jubilife City to Route 203 -> Oreburgh Gate -> Oreburgh City (1st Gym)."
     for max_b, prefixes, obj, _ in SINNOH_MILESTONES:
         if badges <= max_b and any(mname.startswith(p) for p in prefixes):
             return obj
@@ -461,8 +569,18 @@ def _summarize_action_entry(entry: dict[str, Any]) -> str:
     args = entry.get("args") or {}
     outcome = str(entry.get("outcome", ""))
     arg_str = ""
-    if "x" in args and "y" in args:
+    if args.get("target_map_name"):
+        arg_str = f"({args['target_map_name']})"
+    elif args.get("building_name"):
+        arg_str = f"({args['building_name']})"
+    elif "x" in args and "y" in args:
         arg_str = f"({args['x']},{args['y']})"
+    elif args.get("slot") is not None:
+        arg_str = f"(slot={args['slot']})"
+    elif args.get("item_name"):
+        arg_str = f"({args['item_name']})"
+    elif args.get("ball_name"):
+        arg_str = f"({args['ball_name']})"
     elif "direction" in args:
         arg_str = f"({args['direction']})"
     elif "buttons" in args:
@@ -550,29 +668,8 @@ def format_quest_flags(state: PearlGameState, memory: MemoryStore) -> str:
     """Summarize RAM badges, story flags, and Milestone 1 quest status."""
     ov = getattr(state, "overworld", None) or {}
     badges = list(ov.get("badges") or [])
-    bag = getattr(state, "bag", None) or {}
-    key_names = {
-        str(e.get("name") or "").strip().lower()
-        for e in (bag.get("key_items") or [])
-        if int(e.get("qty", 0)) > 0
-    }
     visited_maps = memory.get_visited_maps() if hasattr(memory, "get_visited_maps") else set()
-    m_flags = getattr(state, "story_milestones", None) or ov.get("story_milestones") or {}
-    if not isinstance(m_flags, dict):
-        m_flags = {}
-
-    if m_flags.get("parcel_delivered") or "town map" in key_names:
-        parcel_status = "delivered"
-    elif "parcel" in key_names:
-        parcel_status = "in_bag"
-    else:
-        parcel_status = "pending"
-
-    poketch_status = (
-        "yes"
-        if (m_flags.get("poketch_obtained") or ov.get("has_poketch") or any("pok" in k and "tch" in k for k in key_names))
-        else "no"
-    )
+    parcel_status, poketch_status = _get_quest_statuses(state)
     coal_status = "cleared" if (len(badges) >= 1 or any(str(b).lower() == "coal" for b in badges)) else "pending"
     badge_txt = ", ".join(badges) if badges else "None"
     return (
@@ -589,10 +686,11 @@ def build_turn_prompt(
     memory: MemoryStore,
     library: GameLibrary | None = None,
     watchdog: ProgressWatchdog | None = None,
+    ram_only: bool = False,
 ) -> str:
     """Build a compact, bounded per-turn user prompt from RAM + persistent memory."""
     pad = memory.get_scratchpad()
-    if _is_poisoned_goal(pad.get("current_goal", ""), pad.get("sub_goal", "")):
+    if _is_poisoned_goal(pad.get("current_goal", ""), pad.get("sub_goal", ""), state=state):
         pad = memory.update_goal(
             current_goal="Advance Pokémon Pearl story through Sinnoh: go to Jubilife City and find your rival to give him a parcel",
             sub_goal="Go to Jubilife City (beyond Route 202, north of Sandgem Town) and find your rival to give him a parcel",
@@ -618,7 +716,8 @@ def build_turn_prompt(
         if state.bag:
             lines.extend(["", "## Bag Essentials", f"- {format_bag_essentials(state)}"])
     if state.game_loaded and state.battle.get("active"):
-        battle_block = BattleAnalyzer(library).format_prompt_block(BattleAnalyzer(library).analyze_battle(state))
+        analyzer = BattleAnalyzer(library)
+        battle_block = analyzer.format_prompt_block(analyzer.analyze_battle(state))
         if battle_block:
             lines.extend(["", battle_block])
         if can_capture_pokemon(state)[0]:
@@ -717,7 +816,11 @@ def build_turn_prompt(
     recent_blocked_move = (
         len(pad["last_actions"]) >= 2
         and all(
-            a.get("action") == "move_steps" and '"stopped_reason":"blocked"' in str(a.get("outcome", ""))
+            a.get("action") in ("go_to_connected_map", "enter_building", "navigate_to")
+            and any(
+                tok in str(a.get("outcome", ""))
+                for tok in ('"stopped_reason":"blocked"', '"reason":"blocked"', '"reason":"no_progress"')
+            )
             for a in pad["last_actions"][-2:]
         )
     )
@@ -732,7 +835,7 @@ def build_turn_prompt(
     cutscene_lock_hits = sum(
         1
         for a in pad["last_actions"][-6:]
-        if a.get("action") in ("enter_warp", "navigate_to")
+        if a.get("action") in ("enter_building", "go_to_connected_map", "navigate_to")
         and "ui_changed:cutscene_or_locked" in str(a.get("outcome", ""))
     )
     recent_cutscene_lock_loop = cutscene_lock_hits >= 2
@@ -763,7 +866,7 @@ def build_turn_prompt(
     elif goal_coord_mismatch:
         lines.extend([
             "",
-            f"[HINT: Your goal mentions coordinates from another map, NOT Map {cur_map}. Do NOT call navigate_to on out-of-range coordinates — use enter_warp(x, y) on a W tile on THIS map first!]",
+            f"[HINT: Your goal mentions coordinates from another map, NOT Map {cur_map}. Do NOT call navigate_to on out-of-range coordinates — use go_to_connected_map(target_map_name) or enter_building(building_name) from THIS map's exits first!]",
         ])
     elif state.ui_state in ("cutscene_or_locked", "dialogue", "title_or_intro"):
         lines.extend([
@@ -773,23 +876,31 @@ def build_turn_prompt(
     elif recent_cutscene_lock_loop and state.game_loaded and state.ui_state == "overworld":
         lines.extend([
             "",
-            "[HINT: Repeated enter_warp/navigate_to calls are triggering ui_changed:cutscene_or_locked! STOP repeating that target and call explore_direction(direction='Up' or 'Right', max_steps=16) to leave the area.]",
+            "[HINT: Repeated enter_building/go_to_connected_map/navigate_to calls are triggering ui_changed:cutscene_or_locked! STOP repeating that target and call go_to_connected_map(target_map_name) or navigate_to(x, y) toward the Suggested Unexplored Tile to leave the area.]",
         ])
     elif recent_failed_nav and state.game_loaded and state.ui_state == "overworld":
         lines.extend([
             "",
-            "[HINT: Your recent navigate_to calls failed (obstacles/out-of-range). Use ONLY coordinates from the current Local Map, or call enter_warp(x, y) on an Unvisited Warp, or move_steps in an Open Adjacent direction!]",
+            "[HINT: Your recent navigate_to calls failed (obstacles/out-of-range). Use ONLY coordinates from the current Local Map, or call go_to_connected_map(target_map_name) for an Open Road Exit, or enter_building(building_name) for a Building Door!]",
         ])
     elif recent_blocked_move and state.game_loaded and state.ui_state == "overworld":
-        last_dir = pad["last_actions"][-1].get("args", {}).get("direction", "that direction")
+        last_args = pad["last_actions"][-1].get("args") or {}
+        if last_args.get("target_map_name"):
+            last_target = str(last_args["target_map_name"])
+        elif last_args.get("building_name"):
+            last_target = str(last_args["building_name"])
+        elif "x" in last_args and "y" in last_args:
+            last_target = f"({last_args['x']},{last_args['y']})"
+        else:
+            last_target = "that target"
         lines.extend([
             "",
-            f"[HINT: Your recent move_steps({last_dir}) calls were BLOCKED. Do NOT repeat move_steps({last_dir}) — call navigate_to(x, y) to the Suggested Unexplored Tile or enter_warp(x, y) on a W tile!]",
+            f"[HINT: Your recent navigation to {last_target} was BLOCKED. Do NOT repeat it — call navigate_to(x, y) to the Suggested Unexplored Tile, go_to_connected_map(target_map_name), or enter_building(building_name)!]",
         ])
     elif recent_press_a and state.game_loaded and state.ui_state == "overworld" and not state.dialogue_text:
         lines.extend([
             "",
-            "[HINT: You pressed A repeatedly in the overworld without triggering dialogue (you may be toggling a signpost). Do NOT press A again here — call move_steps or navigate_to toward an unexplored '?' tile or map exit!]",
+            "[HINT: You pressed A repeatedly in the overworld without triggering dialogue (you may be toggling a signpost). Do NOT press A again here — call navigate_to(x, y) toward an unexplored '?' tile or go_to_connected_map(target_map_name) toward a map exit!]",
         ])
     elif tick.turns_since_progress >= 3 and state.game_loaded and cur_map is not None:
         visited_maps = memory.get_visited_maps()
@@ -830,14 +941,16 @@ def build_turn_prompt(
                 warps,
                 key=lambda w: (0 if int(w["dest_map_id"]) == 411 else 1, -len(memory.get_visited_tiles(int(w["dest_map_id"])))),
             )[0]
+            dest_label = exit_w.get("dest_map_name", exit_w["dest_map_id"])
             lines.extend([
                 "",
-                f"[HINT: Exit this indoor room via enter_warp(x={exit_w['x']}, y={exit_w['y']}) toward {exit_w.get('dest_map_name', exit_w['dest_map_id'])}!]",
+                f"[HINT: Exit this indoor room via enter_building(building_name=\"exit\") toward {dest_label}!]",
             ])
 
-    milestone = _milestone_hint(state)
-    if milestone and state.game_loaded and state.ui_state == "overworld":
-        lines.extend(["", f"## Story Milestone Hint\n- {milestone}"])
-
-    lines.extend(["", "Inspect the screenshot and RAM state above, then call the best tool(s) to advance."])
+    closing = (
+        "Inspect the RAM state above, then call the best tool(s) to advance."
+        if ram_only
+        else "Inspect the screenshot and RAM state above, then call the best tool(s) to advance."
+    )
+    lines.extend(["", closing])
     return "\n".join(lines)

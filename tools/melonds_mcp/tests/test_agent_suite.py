@@ -1318,10 +1318,10 @@ def test_cutscene_lock_escape() -> None:
             macros = ActionMacros(mock, ram, mem, frame_sleep=0.0)
             wd = ProgressWatchdog(mock, mem, savestate_dir=Path(td) / "ss", savestate_interval_sec=0)
 
-            # Record two prior enter_warp failures with ui_changed:cutscene_or_locked
-            mem.record_action(1, "enter_warp", {"x": 116, "y": 885}, 'enter_warp={"warped":false,"reason":"ui_changed:cutscene_or_locked"}')
+            # Record two prior navigate_to failures with ui_changed:cutscene_or_locked
+            mem.record_action(1, "navigate_to", {"x": 116, "y": 885}, 'navigate_to={"arrived":false,"reason":"ui_changed:cutscene_or_locked"}')
             mem.record_action(2, "press_sequence", {"buttons": ["A"]}, 'press_sequence={"pressed":["A"]}')
-            mem.record_action(3, "enter_warp", {"x": 116, "y": 885}, 'enter_warp={"warped":false,"reason":"ui_changed:cutscene_or_locked"}')
+            mem.record_action(3, "navigate_to", {"x": 116, "y": 885}, 'navigate_to={"arrived":false,"reason":"ui_changed:cutscene_or_locked"}')
 
             st = ram.read_state()
             prompt = play_agent.build_turn_prompt(
@@ -1331,11 +1331,11 @@ def test_cutscene_lock_escape() -> None:
                 memory=mem,
                 library=lib,
             )
-            assert "ui_changed:cutscene_or_locked" in prompt and "explore_direction" in prompt
+            assert "ui_changed:cutscene_or_locked" in prompt and "go_to_connected_map" in prompt and "explore_direction" not in prompt
 
             fake_llm = FakeOllamaClient([{
                 "content": "",
-                "tool_calls": [{"function": {"name": "enter_warp", "arguments": {"x": 116, "y": 885}}}],
+                "tool_calls": [{"function": {"name": "navigate_to", "arguments": {"x": 116, "y": 885}}}],
             }])
             res = play_agent.run_single_turn(
                 turn=4,
@@ -3776,6 +3776,252 @@ def test_building_pingpong_interact_blacklist_and_lock_ban() -> None:
     print("[PASS] Building ping-pong, interact_target blacklist & lock trigger ban tests")
 
 
+def test_phase1_prompt_and_tool_schema_fixes() -> None:
+    import re
+    import play_agent
+    from battle_engine import BattleAnalyzer
+    from library import GameLibrary
+    from memory_store import MemoryStore
+    from pokemon_pearl_ram import PearlGameState
+    from state_builder import AGENT_TOOLS, _summarize_action_entry, build_turn_prompt, get_active_tools
+    from watchdog import ProgressWatchdog, WatchdogTick
+
+    valid_tool_names = {t["name"] for t in AGENT_TOOLS}
+    legacy_tools = ("enter_warp", "move_steps", "explore_direction", "talk_npc")
+
+    def _assert_no_legacy_hints(prompt_text: str) -> None:
+        for legacy in legacy_tools:
+            assert legacy not in prompt_text, f"Legacy tool {legacy!r} leaked into prompt:\n{prompt_text}"
+        for line in prompt_text.splitlines():
+            if line.startswith("[HINT:") or line.startswith("[SYSTEM:"):
+                for m in re.finditer(r"\b([a-z][a-z0-9_]+)\(", line):
+                    tname = m.group(1)
+                    assert tname in valid_tool_names, f"Hint references unknown tool {tname!r} in line: {line}"
+
+    # 1. _summarize_action_entry preserves semantic tool arguments
+    assert _summarize_action_entry({
+        "turn": 1, "action": "go_to_connected_map", "args": {"target_map_name": "Route 202"}, "outcome": '{"arrived":true}'
+    }).startswith("T1:go_to_connected_map(Route 202)->")
+    assert _summarize_action_entry({
+        "turn": 2, "action": "enter_building", "args": {"building_name": "Trainers' School"}, "outcome": '{"reason":"blocked"}'
+    }).startswith("T2:enter_building(Trainers' School)->")
+    assert _summarize_action_entry({
+        "turn": 3, "action": "battle_move", "args": {"slot": 2}, "outcome": "ok"
+    }).startswith("T3:battle_move(slot=2)->")
+    assert _summarize_action_entry({
+        "turn": 4, "action": "battle_use_item", "args": {"item_name": "Potion"}, "outcome": "ok"
+    }).startswith("T4:battle_use_item(Potion)->")
+    assert _summarize_action_entry({
+        "turn": 5, "action": "throw_pokeball", "args": {"ball_name": "Great Ball"}, "outcome": "ok"
+    }).startswith("T5:throw_pokeball(Great Ball)->")
+
+    lib = GameLibrary()
+    with tempfile.TemporaryDirectory() as td:
+        mem = MemoryStore(Path(td) / "mem.sqlite", worker_id="phase1_check")
+        try:
+            mock = FakeMCPClient()
+            wd = ProgressWatchdog(mock, mem, Path(td) / "saves", savestate_interval_sec=0.0)
+            party = [{"slot": 1, "species_id": 390, "species": "Chimchar", "level": 7, "hp": 24, "max_hp": 24, "status": "OK", "moves": [{"name": "Scratch", "pp": 35}]}]
+
+            # 2. All hint branches in build_turn_prompt + watchdog stuck_alert avoid legacy tools
+            st_ov = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 412, "map_name": "Rival's House 1F", "x": 5, "y": 8, "badges": []},
+                map_events={"warps": [{"x": 6, "y": 10, "dest_map_id": 411, "dest_map_name": "Twinleaf Town"}]},
+                party=party,
+            )
+            # 2a. goal_coord_mismatch
+            mem.update_goal(current_goal="Explore", sub_goal="Check (180,840)")
+            _assert_no_legacy_hints(build_turn_prompt(turn=1, state=st_ov, tick=WatchdogTick(100.0, 0.0, 1), memory=mem, library=lib))
+
+            # 2b. cutscene_lock_loop
+            mem.update_goal(current_goal="Advance story", sub_goal="Leave house")
+            mem.record_action(1, "enter_building", {"building_name": "Exit"}, '{"reason":"ui_changed:cutscene_or_locked"}')
+            mem.record_action(2, "enter_building", {"building_name": "Exit"}, '{"reason":"ui_changed:cutscene_or_locked"}')
+            _assert_no_legacy_hints(build_turn_prompt(turn=3, state=st_ov, tick=WatchdogTick(100.0, 0.0, 1), memory=mem, library=lib))
+
+            # 2c. recent_failed_nav
+            mem.record_action(4, "navigate_to", {"x": 3, "y": 8}, '{"reason":"no_path_found"}')
+            mem.record_action(5, "navigate_to", {"x": 4, "y": 8}, '{"reason":"too_many_obstacles"}')
+            _assert_no_legacy_hints(build_turn_prompt(turn=6, state=st_ov, tick=WatchdogTick(100.0, 0.0, 1), memory=mem, library=lib))
+
+            # 2d. recent_blocked_move
+            mem.record_action(7, "go_to_connected_map", {"target_map_name": "Route 202"}, '{"reason":"blocked"}')
+            mem.record_action(8, "go_to_connected_map", {"target_map_name": "Route 202"}, '{"stopped_reason":"blocked"}')
+            p_blocked = build_turn_prompt(turn=9, state=st_ov, tick=WatchdogTick(100.0, 0.0, 1), memory=mem, library=lib)
+            assert "Route 202" in p_blocked
+            _assert_no_legacy_hints(p_blocked)
+
+            # 2e. recent_press_a
+            for ti in range(10, 14):
+                mem.record_action(ti, "press_sequence", {"buttons": ["A"]}, '{"pressed":["A"]}')
+            _assert_no_legacy_hints(build_turn_prompt(turn=14, state=st_ov, tick=WatchdogTick(100.0, 0.0, 1), memory=mem, library=lib))
+
+            # 2f. indoor room exit hint (412..417)
+            mem.record_action(15, "enter_building", {"building_name": "exit"}, '{"warped":true}')
+            _assert_no_legacy_hints(build_turn_prompt(turn=16, state=st_ov, tick=WatchdogTick(100.0, 0.0, 8), memory=mem, library=lib))
+
+            # 2g. watchdog same_pos_streak >= 12 alert
+            wd.same_pos_streak = 12
+            tick_stuck = WatchdogTick(
+                100.0, 0.0, 12,
+                stuck_alert="[SYSTEM: You have been at Map 412 (5,8) for 12 turns without moving! STOP pressing A on any signpost/object in front of you and use go_to_connected_map or navigate_to to walk away.]",
+            )
+            _assert_no_legacy_hints(build_turn_prompt(turn=17, state=st_ov, tick=tick_stuck, memory=mem, library=lib))
+
+            # 3. state=state passed to _is_poisoned_goal + no duplicate ## Story Milestone Hint
+            mem.update_goal(current_goal="Head south to exit Twinleaf Town", sub_goal="Walk south")
+            st_twinleaf = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 411, "map_name": "Twinleaf Town", "x": 111, "y": 870, "badges": []},
+                party=party,
+            )
+            p_tl = build_turn_prompt(turn=18, state=st_twinleaf, tick=WatchdogTick(100.0, 0.0, 0), memory=mem, library=lib)
+            assert "## Story Milestone Hint" not in p_tl
+            assert "Advance Pokémon Pearl story" in mem.get_scratchpad()["current_goal"]
+
+            # 4. Jubilife milestone progression conditional on parcel_status & poketch_status
+            st_jubilife_parcel = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 343, "map_name": "Jubilife City", "x": 160, "y": 800, "badges": []},
+                bag={"key_items": [{"id": 442, "name": "Parcel", "qty": 1}]},
+                party=party,
+            )
+            p_j1 = build_turn_prompt(turn=19, state=st_jubilife_parcel, tick=WatchdogTick(200.0, 0.0, 0), memory=mem, library=lib)
+            assert "Trainers' School" in p_j1 and "Parcel" in p_j1
+
+            st_jubilife_clowns = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 343, "map_name": "Jubilife City", "x": 160, "y": 800, "badges": [], "story_milestones": {"parcel_delivered": True}},
+                bag={"key_items": [{"id": 443, "name": "Town Map", "qty": 1}]},
+                party=party,
+            )
+            p_j2 = build_turn_prompt(turn=20, state=st_jubilife_clowns, tick=WatchdogTick(200.0, 0.0, 0), memory=mem, library=lib)
+            assert "Pokétch Clowns" in p_j2
+
+            st_jubilife_done = PearlGameState(
+                game_loaded=True,
+                ui_state="overworld",
+                overworld={"map_id": 343, "map_name": "Jubilife City", "x": 160, "y": 800, "badges": [], "story_milestones": {"parcel_delivered": True, "poketch_obtained": True}},
+                bag={"key_items": [{"id": 443, "name": "Town Map", "qty": 1}]},
+                party=party,
+            )
+            p_j3 = build_turn_prompt(turn=21, state=st_jubilife_done, tick=WatchdogTick(200.0, 0.0, 0), memory=mem, library=lib)
+            assert "Head EAST (Right) from Jubilife City to Route 203" in p_j3
+
+            # 5. ram_only flag controls closing screenshot sentence
+            p_ram = build_turn_prompt(turn=22, state=st_jubilife_done, tick=WatchdogTick(200.0, 0.0, 0), memory=mem, library=lib, ram_only=True)
+            p_vis = build_turn_prompt(turn=22, state=st_jubilife_done, tick=WatchdogTick(200.0, 0.0, 0), memory=mem, library=lib, ram_only=False)
+            assert "screenshot" not in p_ram.lower()
+            assert "screenshot" in p_vis.lower()
+
+            # 6. get_active_tools filters accurately across overworld, battle, and dialogue
+            ov_names = {t["name"] for t in get_active_tools(st_jubilife_done)}
+            assert "go_to_connected_map" in ov_names and "enter_building" in ov_names
+            for forbidden in ("type_name", "choose_starter", "battle_move", "battle_run", "throw_pokeball", "analyze_battle"):
+                assert forbidden not in ov_names, f"Unexpected tool {forbidden} in overworld"
+
+            st_wild_balls = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                party=party,
+                bag={"pokeballs": [{"id": 4, "name": "Poké Ball", "qty": 3}]},
+                battle={"active": True, "is_wild": True, "opponent": {"species": "Starly", "level": 3, "hp": 14, "max_hp": 14, "status": "OK"}},
+            )
+            wild_names = {t["name"] for t in get_active_tools(st_wild_balls)}
+            assert {"battle_move", "battle_run", "throw_pokeball", "analyze_battle"}.issubset(wild_names)
+            for forbidden in ("go_to_connected_map", "enter_building", "navigate_to", "type_name", "choose_starter"):
+                assert forbidden not in wild_names, f"Unexpected tool {forbidden} in wild battle"
+
+            st_wild_noballs = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                party=party,
+                bag={"pokeballs": []},
+                battle={"active": True, "is_wild": True, "opponent": {"species": "Starly", "level": 3, "hp": 14, "max_hp": 14, "status": "OK"}},
+            )
+            assert "throw_pokeball" not in {t["name"] for t in get_active_tools(st_wild_noballs)}
+
+            st_trainer = PearlGameState(
+                game_loaded=True,
+                ui_state="battle",
+                party=party,
+                bag={"pokeballs": [{"id": 4, "name": "Poké Ball", "qty": 3}]},
+                battle={"active": True, "is_wild": False, "opponent": {"species": "Bidoof", "level": 5, "hp": 18, "max_hp": 18}},
+            )
+            tr_names = {t["name"] for t in get_active_tools(st_trainer)}
+            assert "throw_pokeball" not in tr_names and "battle_run" not in tr_names and "battle_move" in tr_names
+
+            st_dlg_post = PearlGameState(game_loaded=True, ui_state="dialogue", party=party, dialogue_text="Hello there!")
+            dlg_names = {t["name"] for t in get_active_tools(st_dlg_post)}
+            assert "press_sequence" in dlg_names
+            for forbidden in ("go_to_connected_map", "battle_move", "throw_pokeball", "type_name", "choose_starter"):
+                assert forbidden not in dlg_names, f"Unexpected tool {forbidden} in post-starter dialogue"
+
+            st_intro = PearlGameState(game_loaded=True, ui_state="title_or_intro", party=[], dialogue_text="What is your name?")
+            intro_names = {t["name"] for t in get_active_tools(st_intro)}
+            assert "type_name" in intro_names and "choose_starter" in intro_names
+
+            # 7. BattleAnalyzer instantiated once per turn in build_turn_prompt
+            orig_init = BattleAnalyzer.__init__
+            init_count = 0
+
+            def _counting_init(self_ba: Any, lib_arg: Any = None) -> None:
+                nonlocal init_count
+                init_count += 1
+                orig_init(self_ba, lib_arg)
+
+            BattleAnalyzer.__init__ = _counting_init  # type: ignore[assignment]
+            try:
+                build_turn_prompt(turn=23, state=st_wild_balls, tick=WatchdogTick(200.0, 0.0, 0), memory=mem, library=lib, ram_only=True)
+            finally:
+                BattleAnalyzer.__init__ = orig_init  # type: ignore[assignment]
+            assert init_count == 1, f"Expected BattleAnalyzer instantiated once per turn, got {init_count}"
+
+            # 8. Logged Qwen3:30B-A3B turn stays bounded and passes filtered tools via decide_turn_actions
+            seen_tools: list[list[str]] = []
+
+            class _FakeQwenClient:
+                def chat(self, *, model: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, **kw: Any) -> dict[str, Any]:
+                    seen_tools.append([t["function"]["name"] for t in (tools or [])])
+                    return {"message": {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "go_to_connected_map", "arguments": {"target_map_name": "Route 203"}}}]}}
+
+            class _FakeRam:
+                profile = None
+
+                def read_state(self) -> PearlGameState:
+                    return st_jubilife_done
+
+            macros = ActionMacros(mock, _FakeRam(), mem, frame_sleep=0.0)
+            play_agent.run_single_turn(
+                turn=24,
+                ollama=_FakeQwenClient(),
+                mcp=mock,
+                ram_reader=_FakeRam(),  # type: ignore[arg-type]
+                macros=macros,
+                library=lib,
+                memory=mem,
+                watchdog=wd,
+                model="qwen3:30b-a3b",
+                native_tools=True,
+                use_screenshot=False,
+            )
+            assert seen_tools and "type_name" not in seen_tools[0] and "battle_move" not in seen_tools[0]
+            row = mem.conn.execute("SELECT prompt_text FROM turns ORDER BY turn DESC LIMIT 1").fetchone()
+            assert row is not None and row["prompt_text"]
+            logged_prompt = str(row["prompt_text"])
+            assert "screenshot" not in logged_prompt.lower()
+            _assert_no_legacy_hints(logged_prompt)
+            assert len(logged_prompt) < 6000, f"Prompt unexpectedly large: {len(logged_prompt)} chars"
+        finally:
+            mem.close()
+    print("[PASS] Phase 1 prompt & tool-schema fixes tests")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -3810,6 +4056,7 @@ def main() -> int:
     test_phase5_strategic_state_and_training_readiness()
     test_live_land_data_terrain_and_ledge_pathing()
     test_building_pingpong_interact_blacklist_and_lock_ban()
+    test_phase1_prompt_and_tool_schema_fixes()
     return 0
 
 

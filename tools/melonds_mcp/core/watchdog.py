@@ -569,7 +569,7 @@ class ProgressWatchdog:
         elif not in_battle and self.same_pos_streak >= 12:
             stuck_alert = (
                 f"[SYSTEM: You have been at Map {ov.get('map_id')} ({ov.get('x')},{ov.get('y')}) for {self.same_pos_streak} turns without moving! "
-                "STOP pressing A on any signpost/object in front of you and use move_steps or navigate_to to walk away.]"
+                "STOP pressing A on any signpost/object in front of you and use go_to_connected_map or navigate_to to walk away.]"
             )
         elif self.turns_since_progress >= self.stuck_threshold_turns:
             stuck_alert = (
