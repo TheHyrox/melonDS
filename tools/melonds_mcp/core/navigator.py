@@ -760,6 +760,22 @@ def build_frontier_avoid_set(
                         avoid_warps.add((bx, by))
                         if bdir:
                             frontier_border_edges.add((bx, by, bdir))
+                if bdir == "Left":
+                    for bx in range(min(x_lo, x_hi) - 20, min(x_lo, x_hi) + 1):
+                        for by in range(min(y_lo, y_hi) - 12, max(y_lo, y_hi) + 13):
+                            avoid_warps.add((bx, by))
+                elif bdir == "Right":
+                    for bx in range(max(x_lo, x_hi), max(x_lo, x_hi) + 21):
+                        for by in range(min(y_lo, y_hi) - 12, max(y_lo, y_hi) + 13):
+                            avoid_warps.add((bx, by))
+                elif bdir == "Up":
+                    for bx in range(min(x_lo, x_hi) - 12, max(x_lo, x_hi) + 13):
+                        for by in range(min(y_lo, y_hi) - 20, min(y_lo, y_hi) + 1):
+                            avoid_warps.add((bx, by))
+                elif bdir == "Down":
+                    for bx in range(min(x_lo, x_hi) - 12, max(x_lo, x_hi) + 13):
+                        for by in range(max(y_lo, y_hi), max(y_lo, y_hi) + 21):
+                            avoid_warps.add((bx, by))
     for (fmap, tmap), tiles in crossing_targets.items():
         if fmap == map_id and is_banned_fn(fmap, tmap, turn):
             for cx, cy in tiles:

@@ -471,6 +471,11 @@ def _milestone_hint(state: PearlGameState | None) -> str | None:
                 "then head EAST (Right) to Route 203 -> Oreburgh Gate -> Oreburgh City."
             )
         return "Head EAST (Right) from Jubilife City to Route 203 -> Oreburgh Gate -> Oreburgh City (1st Gym)."
+    if badges == 0 and any(mname.startswith(p) for p in ("Oreburgh City", "Oreburgh Mine", "Oreburgh Gym")):
+        m_flags = getattr(state, "story_milestones", None) or state.overworld.get("story_milestones") or {}
+        if not isinstance(m_flags, dict) or not m_flags.get("roark_left_mine"):
+            return "Find Roark inside Oreburgh Mine (south of Oreburgh City) so he returns to Oreburgh Gym."
+        return "Roark has returned! Challenge Oreburgh Gym to earn the Coal Badge."
     for max_b, prefixes, obj, _ in SINNOH_MILESTONES:
         if badges <= max_b and any(mname.startswith(p) for p in prefixes):
             return obj
@@ -670,11 +675,18 @@ def format_quest_flags(state: PearlGameState, memory: MemoryStore) -> str:
     badges = list(ov.get("badges") or [])
     visited_maps = memory.get_visited_maps() if hasattr(memory, "get_visited_maps") else set()
     parcel_status, poketch_status = _get_quest_statuses(state)
-    coal_status = "cleared" if (len(badges) >= 1 or any(str(b).lower() == "coal" for b in badges)) else "pending"
+    m_flags = getattr(state, "story_milestones", None) or ov.get("story_milestones") or {}
+    if not isinstance(m_flags, dict):
+        m_flags = {}
+    clowns = int(m_flags.get("poketch_clowns_found", 0) or 0)
+    poketch_desc = "yes" if poketch_status == "yes" else f"no ({clowns}/3 clowns)"
+    coal_cleared = len(badges) >= 1 or any(str(b).lower() == "coal" for b in badges)
+    coal_status = "cleared" if coal_cleared else "pending"
+    roark_status = "in_gym" if (coal_cleared or m_flags.get("roark_left_mine")) else "in_mine"
     badge_txt = ", ".join(badges) if badges else "None"
     return (
         f"Badges ({len(badges)}): {badge_txt} | RAM Story Flags: {getattr(state, 'story_flags_count', 0)} | "
-        f"Parcel: {parcel_status} | Pokétch: {poketch_status} | Gym 1 (Coal): {coal_status} | Maps Visited: {len(visited_maps)}"
+        f"Parcel: {parcel_status} | Pokétch: {poketch_desc} | Roark: {roark_status} | Gym 1 (Coal): {coal_status} | Maps Visited: {len(visited_maps)}"
     )
 
 

@@ -956,6 +956,126 @@ def test_building_pingpong_interact_blacklist_and_lock_ban() -> None:
     print("[PASS] Building ping-pong, interact_target blacklist & lock trigger ban tests")
 
 
+def test_phase3_live_ram_audit_and_dialogue_macros() -> None:
+    from pokemon_pearl_ram import PearlGameState
+    from state_builder import format_quest_flags
+
+    lib = GameLibrary()
+    # 1. Live LandDataManager & key-item audit on bootAfterStarterAndCaptureTutorialSaveState.mln
+    mln_path = Path(__file__).resolve().parents[3] / "bootAfterStarterAndCaptureTutorialSaveState.mln"
+    if mln_path.is_file():
+        mln = mln_path.read_bytes()
+        mcp = FakeMCPClient()
+        mcp.ram[:] = mln[0x24 : 0x24 + 0x400000]
+        prof = PearlMemoryProfile()
+        reader = PokemonPearlRAMReader(mcp, library=lib, profile=prof)
+        st = reader.read_state()
+        assert st.game_loaded and st.overworld["map_id"] == 342
+        px, py = int(st.overworld["x"]), int(st.overworld["y"])
+        assert (px, py) == (111, 862) and st.overworld["facing"] == "Down"
+
+        blocked = {(int(a), int(b)) for a, b in st.terrain.get("blocked_tiles", [])}
+        water = {(int(a), int(b)) for a, b in st.terrain.get("water_tiles", [])}
+        assert (px, py) not in blocked and (px, py) not in water
+        # Corridor x=110..113 at y=862..863 must be open; tree edges x=109, 114 at y=862 must be blocked
+        for cx in range(110, 114):
+            assert (cx, 862) not in blocked and (cx, 863) not in blocked, f"Expected corridor tile ({cx},862/863) open"
+        assert (109, 862) in blocked and (114, 862) in blocked
+        for npc in st.map_events.get("npcs", []):
+            assert (int(npc["x"]), int(npc["y"])) not in blocked, f"NPC on blocked tile: {npc}"
+
+        key_names = {e["name"] for e in (st.bag.get("key_items") or []) if int(e.get("qty", 0)) > 0}
+        assert "Parcel" in key_names, f"Expected Parcel (item 459) in key_items, got {st.bag.get('key_items')}"
+        with tempfile.TemporaryDirectory() as td:
+            mem = MemoryStore(Path(td) / "mem.sqlite", worker_id="p3_audit")
+            try:
+                qflags = format_quest_flags(st, mem)
+                assert "Parcel: in_bag" in qflags, f"Unexpected quest flags: {qflags}"
+            finally:
+                mem.close()
+
+    # 2. Hardened NPC dialogue & Yes/No macros (RAM-verified)
+    with tempfile.TemporaryDirectory() as td:
+        mem = MemoryStore(Path(td) / "dlg.sqlite", worker_id="p3_dlg")
+        try:
+            class _SeqRam:
+                def __init__(self, states: list[PearlGameState]) -> None:
+                    self.states = list(states)
+                    self.idx = 0
+
+                def read_state(self) -> PearlGameState:
+                    return self.states[min(self.idx, len(self.states) - 1)]
+
+            class _SeqMCP(FakeMCPClient):
+                def __init__(self, ram_obj: _SeqRam, advance_on_buttons: bool = True) -> None:
+                    super().__init__()
+                    self.ram_obj = ram_obj
+                    self.advance_on_buttons = advance_on_buttons
+
+                def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+                    res = super().call_tool(name, arguments)
+                    if name == "inject_input" and self.advance_on_buttons:
+                        self.ram_obj.idx += 1
+                    return res
+
+            # 2a. Multi-box NPC dialogue completes on return to overworld
+            s_d1 = PearlGameState(game_loaded=True, ui_state="dialogue", can_move=False, dialogue_text="Welcome to Trainers' School!")
+            s_d2 = PearlGameState(game_loaded=True, ui_state="dialogue", can_move=False, dialogue_text="Oh! You brought the Parcel!")
+            s_ov = PearlGameState(game_loaded=True, ui_state="overworld", can_move=True, dialogue_text="")
+            ram1 = _SeqRam([s_d1, s_d2, s_ov])
+            mcp1 = _SeqMCP(ram1)
+            macros1 = ActionMacros(mcp1, ram1, mem, frame_sleep=0.0)
+            adv_ok = macros1.advance_npc_dialogue(max_boxes=8, step_frames=1)
+            assert adv_ok["completed"] is True and adv_ok["boxes_advanced"] == 2
+            assert len(adv_ok["messages"]) == 2
+
+            # 2b. Multi-box dialogue stops cleanly on Yes/No prompt
+            s_yn = PearlGameState(game_loaded=True, ui_state="dialogue", can_move=False, dialogue_text="Do you want the Pokétch? YES / NO")
+            ram2 = _SeqRam([s_d1, s_yn])
+            mcp2 = _SeqMCP(ram2)
+            macros2 = ActionMacros(mcp2, ram2, mem, frame_sleep=0.0)
+            adv_choice = macros2.advance_npc_dialogue(max_boxes=8, step_frames=1, stop_on_choice=True)
+            assert adv_choice["completed"] is False and adv_choice["stopped_on_choice"] is True
+            assert "Pokétch" in adv_choice["choice_prompt"]
+
+            # 2c. Stalled dialogue fails fast with DIALOGUE_STALLED
+            ram3 = _SeqRam([s_d1])
+            mcp3 = _SeqMCP(ram3, advance_on_buttons=False)
+            macros3 = ActionMacros(mcp3, ram3, mem, frame_sleep=0.0)
+            adv_stall = macros3.advance_npc_dialogue(max_boxes=8, step_frames=1)
+            assert adv_stall["completed"] is False and adv_stall["error_code"] == "DIALOGUE_STALLED"
+
+            # 2d. answer_yes_no("yes") and answer_yes_no("no") verify RAM transition & advance post-text
+            s_post = PearlGameState(game_loaded=True, ui_state="dialogue", can_move=False, dialogue_text="Here is your Pokétch!")
+            ram4 = _SeqRam([s_yn, s_post, s_ov])
+            mcp4 = _SeqMCP(ram4)
+            macros4 = ActionMacros(mcp4, ram4, mem, frame_sleep=0.0)
+            yn_yes = macros4.answer_yes_no("yes", step_frames=1)
+            assert yn_yes["answered"] is True and yn_yes["choice"] == "yes" and yn_yes["post_dialogue_completed"] is True
+            inject_btns = [args["buttons"] for nm, args in mcp4.calls if nm == "inject_input"]
+            assert inject_btns[0] == ["Up", "A"]
+
+            ram5 = _SeqRam([s_yn, s_ov])
+            mcp5 = _SeqMCP(ram5)
+            macros5 = ActionMacros(mcp5, ram5, mem, frame_sleep=0.0)
+            yn_no = macros5.answer_yes_no("no", step_frames=1)
+            assert yn_no["answered"] is True and yn_no["choice"] == "no"
+            assert [args["buttons"] for nm, args in mcp5.calls if nm == "inject_input"][0] == ["Down", "A"]
+
+            # 2e. answer_yes_no fails fast in clean overworld or on unresponsive prompt
+            ram6 = _SeqRam([s_ov])
+            macros6 = ActionMacros(_SeqMCP(ram6), ram6, mem, frame_sleep=0.0)
+            assert macros6.answer_yes_no("yes", step_frames=1)["error_code"] == "NOT_IN_PROMPT"
+
+            ram7 = _SeqRam([s_yn])
+            macros7 = ActionMacros(_SeqMCP(ram7, advance_on_buttons=False), ram7, mem, frame_sleep=0.0)
+            assert macros7.answer_yes_no("yes", step_frames=1)["error_code"] == "PROMPT_DESYNC"
+        finally:
+            mem.close()
+
+    print("[PASS] Phase 3 live LandDataManager audit & hardened NPC dialogue/Yes-No macro tests")
+
+
 def main() -> int:
     test_gen4_data_integrity()
     test_ram_reader_and_pkm_decryption()
@@ -968,6 +1088,7 @@ def main() -> int:
     test_border_pingpong_and_door_fade_fixes()
     test_live_land_data_terrain_and_ledge_pathing()
     test_building_pingpong_interact_blacklist_and_lock_ban()
+    test_phase3_live_ram_audit_and_dialogue_macros()
     return 0
 
 

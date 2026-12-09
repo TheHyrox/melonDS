@@ -999,6 +999,73 @@ def test_phase2_dedup_and_boundaries() -> None:
     print("[PASS] Phase 2 deduplication, boundary & ollama_agent removal tests")
 
 
+def test_phase3_jubilife_oreburgh_quest_flags() -> None:
+    from pokemon_pearl_ram import PearlGameState
+    from state_builder import _milestone_hint, format_quest_flags
+
+    lib = GameLibrary()
+    prof = PearlMemoryProfile()
+    mcp = FakeMCPClient()
+    base = 0x02200000
+    mcp.write_u32(prof.base_ptr_addr, base)
+    mcp.write_u16(base + prof.map_id_offset, 343)  # Jubilife City
+    mcp.write_s16(base + prof.x_offset, 160)
+    mcp.write_s16(base + prof.y_offset, 800)
+    mcp.write_u32(prof.overworld_overlay_addr or 0x021D74E0, prof.overworld_overlay_sig or 0x1C04B510)
+
+    # Set parcel_delivered (0x80), poketch_clown_1 (0x84), poketch_clown_2 (0x85)
+    raw_base_off = prof.event_flags_raw_offset
+    for fid in (0x0080, 0x0084, 0x0085):
+        addr = base + raw_base_off + (fid // 8)
+        cur = mcp.ram[addr - 0x02000000]
+        mcp.write_u8(addr, cur | (1 << (fid % 8)))
+
+    reader = PokemonPearlRAMReader(mcp, library=lib, profile=prof)
+    st = reader.read_state()
+    assert st.story_milestones["parcel_delivered"] is True
+    assert st.story_milestones["poketch_clowns_found"] == 2
+    assert st.story_milestones["poketch_obtained"] is False
+    assert st.story_milestones["roark_in_mine"] is True
+
+    with tempfile.TemporaryDirectory() as td:
+        mem = MemoryStore(Path(td) / "qflags.sqlite", worker_id="p3_qflags")
+        try:
+            q_str = format_quest_flags(st, mem)
+            assert "Parcel: delivered" in q_str
+            assert "Pokétch: no (2/3 clowns)" in q_str
+            assert "Roark: in_mine" in q_str
+
+            # Now set poketch_clown_3 (0x86), poketch_obtained (0x83), roark_left_mine (0x93)
+            for fid in (0x0083, 0x0086, 0x0093):
+                addr = base + raw_base_off + (fid // 8)
+                cur = mcp.ram[addr - 0x02000000]
+                mcp.write_u8(addr, cur | (1 << (fid % 8)))
+            st2 = reader.read_state()
+            assert st2.story_milestones["poketch_clowns_found"] == 3
+            assert st2.story_milestones["poketch_obtained"] is True
+            assert st2.story_milestones["roark_left_mine"] is True
+            q_str2 = format_quest_flags(st2, mem)
+            assert "Pokétch: yes" in q_str2 and "Roark: in_gym" in q_str2
+        finally:
+            mem.close()
+
+    st_ore_mine = PearlGameState(
+        game_loaded=True,
+        ui_state="overworld",
+        overworld={"map_id": 100, "map_name": "Oreburgh City", "x": 10, "y": 10, "badges": []},
+        story_milestones={"roark_left_mine": False, "roark_in_mine": True},
+    )
+    assert "Oreburgh Mine" in (_milestone_hint(st_ore_mine) or "")
+    st_ore_gym = PearlGameState(
+        game_loaded=True,
+        ui_state="overworld",
+        overworld={"map_id": 100, "map_name": "Oreburgh City", "x": 10, "y": 10, "badges": []},
+        story_milestones={"roark_left_mine": True, "roark_in_mine": False},
+    )
+    assert "Oreburgh Gym" in (_milestone_hint(st_ore_gym) or "")
+    print("[PASS] Phase 3 Jubilife & Oreburgh RAM quest flag tests")
+
+
 def main() -> int:
     test_memory_store_and_library()
     test_watchdog_and_agent_loop()
@@ -1010,6 +1077,7 @@ def main() -> int:
     test_phase5_strategic_state_and_training_readiness()
     test_phase1_prompt_and_tool_schema_fixes()
     test_phase2_dedup_and_boundaries()
+    test_phase3_jubilife_oreburgh_quest_flags()
     return 0
 
 

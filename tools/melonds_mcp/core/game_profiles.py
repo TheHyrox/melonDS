@@ -139,6 +139,16 @@ class GameProfile:
     event_flags_offset: int = 0x11F0
     event_flags_len: int = 356
     event_flags_raw_offset: int = 0x11F0
+    story_flag_ids: dict[str, int] = field(
+        default_factory=lambda: {
+            "parcel_delivered": 0x0080,
+            "poketch_obtained": 0x0083,
+            "poketch_clown_1": 0x0084,
+            "poketch_clown_2": 0x0085,
+            "poketch_clown_3": 0x0086,
+            "roark_left_mine": 0x0093,
+        }
+    )
     map_events_offset: int = 0x23CA0
     map_obj_mgr_ptr_offset: int | None = 0x22A00
     dialogue_ptr_offset: int = 0x29780

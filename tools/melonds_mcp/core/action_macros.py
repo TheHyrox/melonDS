@@ -45,6 +45,16 @@ def _canonical_button(btn: str) -> str:
     return b
 
 
+def _is_choice_dialogue(text: str) -> bool:
+    """Return True if dialogue text appears to present a Yes/No or menu choice."""
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    return "?" in low or any(
+        cue in low for cue in ("yes", "no", "which", "choose", "forget", "learn", "nickname", "switch")
+    )
+
+
 def astar_path(
     start: tuple[int, int],
     goal: tuple[int, int],
@@ -769,6 +779,169 @@ class ActionMacros:
             self._step_or_inject([btn], hold_frames=4, wait_frames=step_frames)
             state = self.ram.read_state()
         return messages, state
+
+    def advance_npc_dialogue(
+        self,
+        *,
+        max_boxes: int = 16,
+        step_frames: int = 6,
+        stop_on_choice: bool = True,
+    ) -> dict[str, Any]:
+        """Advance multi-box NPC dialogue via RAM state checks, stopping on choice prompts or overworld return."""
+        state = self.ram.read_state()
+        if not getattr(state, "game_loaded", False):
+            return {"completed": False, "error_code": "GAME_NOT_LOADED", "boxes_advanced": 0, "messages": []}
+
+        def _is_clean_overworld(st: Any) -> bool:
+            return (
+                getattr(st, "game_loaded", False)
+                and getattr(st, "ui_state", "") == "overworld"
+                and bool(getattr(st, "can_move", False))
+                and not str(getattr(st, "dialogue_text", "") or "").strip()
+            )
+
+        if _is_clean_overworld(state):
+            return {
+                "completed": True,
+                "stopped_on_choice": False,
+                "boxes_advanced": 0,
+                "messages": [],
+                "ui_state": "overworld",
+                "can_move": True,
+            }
+
+        messages: list[str] = []
+        boxes = 0
+        stagnant = 0
+        for _ in range(max(1, int(max_boxes))):
+            dlg = str(getattr(state, "dialogue_text", "") or "").strip()
+            if dlg:
+                snippet = dlg[:140]
+                if not messages or messages[-1] != snippet:
+                    messages.append(snippet)
+            if stop_on_choice and _is_choice_dialogue(dlg):
+                return {
+                    "completed": False,
+                    "stopped_on_choice": True,
+                    "choice_prompt": dlg,
+                    "boxes_advanced": boxes,
+                    "messages": messages,
+                    "ui_state": getattr(state, "ui_state", ""),
+                    "can_move": bool(getattr(state, "can_move", False)),
+                }
+
+            prev_ui = getattr(state, "ui_state", "")
+            self._step_or_inject(["A"], hold_frames=4, wait_frames=step_frames)
+            changed, after = self.poll_state(
+                lambda st: (
+                    _is_clean_overworld(st)
+                    or str(getattr(st, "dialogue_text", "") or "").strip() != dlg
+                    or getattr(st, "ui_state", "") != prev_ui
+                ),
+                max_polls=4,
+                step_frames=step_frames,
+            )
+            boxes += 1
+            state = after
+            if _is_clean_overworld(state):
+                return {
+                    "completed": True,
+                    "stopped_on_choice": False,
+                    "boxes_advanced": boxes,
+                    "messages": messages,
+                    "ui_state": "overworld",
+                    "can_move": True,
+                }
+            if changed:
+                stagnant = 0
+            else:
+                stagnant += 1
+                if stagnant >= 3:
+                    return {
+                        "completed": False,
+                        "error_code": "DIALOGUE_STALLED",
+                        "reason": "dialogue_did_not_advance",
+                        "boxes_advanced": boxes,
+                        "messages": messages,
+                        "ui_state": getattr(state, "ui_state", ""),
+                        "can_move": bool(getattr(state, "can_move", False)),
+                    }
+
+        return {
+            "completed": False,
+            "error_code": "MAX_BOXES_REACHED",
+            "boxes_advanced": boxes,
+            "messages": messages,
+            "ui_state": getattr(state, "ui_state", ""),
+            "can_move": bool(getattr(state, "can_move", False)),
+        }
+
+    def answer_yes_no(
+        self,
+        choice: str = "yes",
+        *,
+        step_frames: int = 6,
+        advance_after: bool = True,
+        max_post_boxes: int = 10,
+    ) -> dict[str, Any]:
+        """Select Yes or No in a Gen 4 dialogue choice box and verify the RAM transition."""
+        norm = (choice or "").strip().lower()
+        if norm not in ("yes", "no"):
+            return {"answered": False, "error_code": "INVALID_CHOICE", "choice": choice}
+
+        state = self.ram.read_state()
+        if not getattr(state, "game_loaded", False):
+            return {"answered": False, "error_code": "NOT_IN_PROMPT", "choice": norm, "ui_state": getattr(state, "ui_state", "")}
+
+        dlg = str(getattr(state, "dialogue_text", "") or "").strip()
+        ui = str(getattr(state, "ui_state", "") or "")
+        if ui == "overworld" and bool(getattr(state, "can_move", False)) and not dlg:
+            return {"answered": False, "error_code": "NOT_IN_PROMPT", "choice": norm, "ui_state": ui}
+
+        def _prompt_changed(st: Any) -> bool:
+            return (
+                str(getattr(st, "dialogue_text", "") or "").strip() != dlg
+                or str(getattr(st, "ui_state", "") or "") != ui
+                or bool(getattr(st, "can_move", False)) != bool(getattr(state, "can_move", False))
+            )
+
+        primary = ["Up", "A"] if norm == "yes" else ["Down", "A"]
+        fallback = ["A"] if norm == "yes" else ["B"]
+        changed = False
+        after = state
+        for seq in (primary, fallback):
+            self._step_or_inject(seq, hold_frames=4, wait_frames=step_frames)
+            changed, after = self.poll_state(_prompt_changed, max_polls=4, step_frames=step_frames)
+            if changed:
+                break
+
+        if not changed:
+            return {
+                "answered": False,
+                "error_code": "PROMPT_DESYNC",
+                "choice": norm,
+                "ui_state": getattr(after, "ui_state", ""),
+                "dialogue_text": str(getattr(after, "dialogue_text", "") or ""),
+            }
+
+        result: dict[str, Any] = {
+            "answered": True,
+            "choice": norm,
+            "ui_state": getattr(after, "ui_state", ""),
+            "can_move": bool(getattr(after, "can_move", False)),
+            "messages": [],
+        }
+        if advance_after and not (
+            getattr(after, "ui_state", "") == "overworld"
+            and bool(getattr(after, "can_move", False))
+            and not str(getattr(after, "dialogue_text", "") or "").strip()
+        ):
+            adv = self.advance_npc_dialogue(max_boxes=max_post_boxes, step_frames=step_frames, stop_on_choice=True)
+            result["messages"] = adv.get("messages", [])
+            result["ui_state"] = adv.get("ui_state", result["ui_state"])
+            result["can_move"] = adv.get("can_move", result["can_move"])
+            result["post_dialogue_completed"] = bool(adv.get("completed"))
+        return result
 
     def switch_pokemon(self, slot: int) -> dict[str, Any]:
         """Switch to party slot (2..6) during a battle via touchscreen menu with RAM verification."""

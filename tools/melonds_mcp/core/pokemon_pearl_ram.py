@@ -278,6 +278,7 @@ _COMMON_GEN4_ITEMS: dict[int, str] = {
     79: "Repel",
     428: "Explorer Kit",
     433: "Journal",
+    437: "Pal Pad",
     444: "Town Map",
     445: "Vs. Seeker",
     446: "Coin Case",
@@ -285,8 +286,11 @@ _COMMON_GEN4_ITEMS: dict[int, str] = {
     448: "Good Rod",
     449: "Super Rod",
     450: "Bicycle",
-    458: "Parcel",
-    459: "Pal Pad",
+    458: "Red Chain",
+    459: "Parcel",
+    460: "Coupon 1",
+    461: "Coupon 2",
+    462: "Coupon 3",
 }
 
 
@@ -317,6 +321,7 @@ class PearlGameState:
     dialogue_text: str = ""
     can_move: bool = True
     story_flags_count: int = 0
+    story_milestones: dict[str, Any] = field(default_factory=dict)
     bag: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     pokedex: dict[str, Any] = field(default_factory=dict)
     terrain: dict[str, list[list[int]]] = field(default_factory=dict)
@@ -1233,6 +1238,42 @@ class PokemonPearlRAMReader:
             pokedex = self._read_pokedex(base)
             terrain = self._read_terrain_grid(x, y, base=base) if ui_state == "overworld" else {}
 
+            flag_ids = getattr(p, "story_flag_ids", None) or {}
+            raw_off = getattr(p, "event_flags_raw_offset", None)
+            raw_delta = max(0, int(p.event_flags_offset) - int(raw_off if raw_off is not None else p.event_flags_offset))
+
+            def _flag_bit(flag_id: int | None) -> bool:
+                if flag_id is None:
+                    return False
+                bidx = (int(flag_id) // 8) - raw_delta
+                if 0 <= bidx < len(flags_raw):
+                    return bool(flags_raw[bidx] & (1 << (int(flag_id) % 8)))
+                return False
+
+            key_names = {
+                str(e.get("name") or "").strip().lower()
+                for e in (bag.get("key_items") or [])
+                if int(e.get("qty", 0)) > 0
+            }
+            clown_flags = sum(
+                1 for k in ("poketch_clown_1", "poketch_clown_2", "poketch_clown_3") if _flag_bit(flag_ids.get(k))
+            )
+            coupon_items = sum(1 for c in ("coupon 1", "coupon 2", "coupon 3") if c in key_names)
+            poketch_clowns_found = min(3, max(clown_flags, coupon_items))
+            parcel_delivered = _flag_bit(flag_ids.get("parcel_delivered")) or ("town map" in key_names)
+            poketch_obtained = _flag_bit(flag_ids.get("poketch_obtained")) or any(
+                "pok" in k and "tch" in k for k in key_names
+            )
+            coal_cleared = len(badges) >= 1 or any(str(b).lower() == "coal" for b in badges)
+            roark_left_mine = _flag_bit(flag_ids.get("roark_left_mine")) or coal_cleared
+            story_milestones = {
+                "parcel_delivered": parcel_delivered,
+                "poketch_clowns_found": poketch_clowns_found,
+                "poketch_obtained": poketch_obtained,
+                "roark_left_mine": roark_left_mine,
+                "roark_in_mine": not roark_left_mine,
+            }
+
             return PearlGameState(
                 game_loaded=True,
                 ui_state=ui_state,
@@ -1255,6 +1296,7 @@ class PokemonPearlRAMReader:
                 dialogue_text=dialogue_text,
                 can_move=can_move,
                 story_flags_count=story_flags_count,
+                story_milestones=story_milestones,
                 bag=bag,
                 pokedex=pokedex,
                 terrain=terrain,
