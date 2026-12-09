@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from battle_engine import BattleAnalyzer
 from team_architect import TeamArchitect
 
 # Gen 4 Battle Bag bottom-screen pocket coordinates
@@ -949,3 +950,143 @@ def decide_move_learn(
         "ui_state": getattr(after, "ui_state", "unknown"),
         "battle_messages": msgs[-4:],
     }
+
+
+def probe_stale_battle(
+    mcp: Any,
+    macros: Any,
+    ram: Any,
+    state: Any,
+    last_pos: tuple[int, int, int] | None,
+    battle_turns: int,
+    stagnant_turns: int,
+) -> tuple[bool, tuple[int, int, int] | None]:
+    """Detect whether `in_battle` RAM flag is stale while the player is actually in the overworld."""
+    if not getattr(state, "game_loaded", False):
+        return False, last_pos
+    ov = getattr(state, "overworld", None) or {}
+    if "map_id" not in ov or "x" not in ov or "y" not in ov:
+        return False, last_pos
+    cur_pos = (int(ov["map_id"]), int(ov["x"]), int(ov["y"]))
+    if last_pos is None:
+        last_pos = cur_pos
+    if cur_pos != last_pos and battle_turns >= 2:
+        ram._stale_battle_override = True
+        return True, cur_pos
+    if stagnant_turns >= 12 and (stagnant_turns % 6) == 0:
+        try:
+            mcp.call_tool("inject_input", {"buttons": ["Down"], "mode": "press", "frames": 16})
+            macros._sleep_frames(20)
+            probed = ram.read_state()
+            if getattr(probed, "game_loaded", False) and "map_id" in probed.overworld:
+                probed_pos = (
+                    int(probed.overworld["map_id"]),
+                    int(probed.overworld["x"]),
+                    int(probed.overworld["y"]),
+                )
+                if probed_pos != cur_pos:
+                    ram._stale_battle_override = True
+                    return True, probed_pos
+        except Exception:
+            pass
+    return False, last_pos
+
+
+def advance_battle_dialogue_step(macros: Any, battle_turns: int, stagnant_turns: int) -> str:
+    """Advance battle intro/victory dialogue or break out of move-learn / sub-menu loops."""
+    if stagnant_turns >= 10:
+        phase = (battle_turns // 3) % 4
+        if phase == 0:
+            macros.tap_screen(236, 172, hold_frames=6)
+            macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+        elif phase == 1:
+            macros.press_sequence(["Down", "A", "A"], hold_frames=4, delay_frames=6)
+        elif phase == 2:
+            macros.press_sequence(["Up", "A", "A"], hold_frames=4, delay_frames=6)
+        else:
+            macros.press_sequence(["B", "B", "A"], hold_frames=4, delay_frames=6)
+    elif stagnant_turns >= 6 and (battle_turns % 4) == 0:
+        macros.tap_screen(236, 172, hold_frames=6)
+        macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+    elif stagnant_turns >= 3:
+        macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+    else:
+        macros.press_sequence(["A", "A", "B"], hold_frames=4, delay_frames=6)
+    return f"battle_advance_text(t={battle_turns})"
+
+
+def execute_heuristic_battle_turn(
+    macros: Any,
+    ram: Any,
+    library: Any,
+    state: Any,
+    *,
+    battle_turns: int,
+    run_attempts: int,
+    switch_attempts: int,
+    memory: Any | None = None,
+    worker_id: str = "fast",
+    recorded_matchups: set[tuple[str, str]] | None = None,
+) -> tuple[str, int, int]:
+    """Execute one deterministic heuristic battle turn via BattleAnalyzer + battle_switch/move/run."""
+    battle = getattr(state, "battle", None) or {}
+    opp = battle.get("opponent")
+    bmoves = battle.get("moves") or []
+    analysis = BattleAnalyzer(library).analyze_battle(state)
+    rec = analysis.get("recommendation") or {}
+
+    if rec.get("action") == "switch" and switch_attempts < 1 and rec.get("best_switch_slot"):
+        switch_attempts += 1
+        sw_res = battle_switch(macros, ram, int(rec["best_switch_slot"]), forced_faint=False, max_attempts=1)
+        if sw_res.get("switched"):
+            return f"battle_switch:slot={rec['best_switch_slot']}", run_attempts, switch_attempts
+
+    best_mv = None
+    best_slot = rec.get("best_move_slot")
+    if best_slot is not None:
+        for mv in bmoves:
+            if int(mv.get("slot", 0)) == int(best_slot) and int(mv.get("pp", 0)) > 0:
+                best_mv = mv
+                break
+    if best_mv is None:
+        best_score = 0.0
+        for mv in bmoves:
+            if mv.get("pp", 0) <= 0 or mv.get("category") == "Status":
+                continue
+            power = int(mv.get("power", 0))
+            eff_power = power if power > 0 else 30
+            score = eff_power * float(mv.get("multiplier", 1.0))
+            if score > best_score:
+                best_score = score
+                best_mv = mv
+
+    party = getattr(state, "party", None) or []
+    low_hp = bool(
+        party
+        and int(party[0].get("max_hp", 0)) > 0
+        and int(party[0].get("hp", 0)) * 10 < int(party[0].get("max_hp", 1)) * 4
+    )
+    run_turn_threshold = 4 if low_hp else 10
+    can_run = battle.get("is_wild") is not False
+
+    if best_mv is None or (can_run and battle_turns > run_turn_threshold and run_attempts < 3):
+        if best_mv is None:
+            macros.press_sequence(["A", "A", "A"], hold_frames=4, delay_frames=6)
+            return f"battle_struggle_or_advance(t={battle_turns})", run_attempts, switch_attempts
+        run_attempts += 1
+        battle_run(macros, ram, state=state, max_attempts=1)
+        return f"battle_run(t={battle_turns},attempt={run_attempts})", run_attempts, switch_attempts
+
+    if opp and float(best_mv.get("multiplier", 1.0)) != 1.0 and memory is not None:
+        key = (best_mv["type"], opp["species"])
+        if recorded_matchups is None or key not in recorded_matchups:
+            if recorded_matchups is not None:
+                recorded_matchups.add(key)
+            memory.add_knowledge(
+                topic="battle",
+                fact=f"{best_mv['type']} moves deal {best_mv['multiplier']}x to {opp['species']}.",
+                source=f"worker:{worker_id}",
+            )
+
+    battle_move(macros, ram, int(best_mv.get("slot") or 1), state=state, max_attempts=1)
+    return f"battle_move:{best_mv['name']}({best_mv.get('effectiveness', '1x')})", run_attempts, switch_attempts

@@ -24,14 +24,28 @@ for _p in (_MCP_ROOT, _MCP_ROOT / "core", _MCP_ROOT / "ui", Path(__file__).resol
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 from action_macros import VALID_DIRECTIONS, ActionMacros
-from battle_controller import battle_move as ctrl_battle_move, battle_run as ctrl_battle_run
-from battle_engine import BattleAnalyzer
+from battle_controller import (
+    advance_battle_dialogue_step,
+    battle_switch,
+    execute_heuristic_battle_turn,
+    probe_stale_battle,
+)
 from game_profiles import detect_profile_from_ram, get_profile
 from library import GameLibrary
+from llm_client import MCPStdioClient
 from map_tiers import map_tier, rank_open_borders
 from memory_store import MemoryStore
-from navigator import OverworldNavigator
-from llm_client import MCPStdioClient
+from navigator import (
+    OverworldNavigator,
+    _find_nearest_frontier,
+    build_frontier_avoid_set,
+    collect_exploration_grid,
+    detect_map_pingpong,
+    record_border_transition,
+    record_overworld_warp_discoveries,
+    recover_blocked_overworld_streak,
+    select_warp_target,
+)
 from pokemon_pearl_ram import (
     PearlGameState,
     PearlMemoryProfile,
@@ -41,61 +55,6 @@ from pokemon_pearl_ram import (
 from watchdog import ProgressWatchdog
 
 DEFAULT_STATE_DIR = Path(__file__).resolve().parents[3] / "reports" / "pearl_agent"
-
-
-def _find_nearest_frontier(
-    start: tuple[int, int],
-    visited: set[tuple[int, int]],
-    blocked: set[tuple[int, int]],
-    max_radius: int = 18,
-    avoid: set[tuple[int, int]] | None = None,
-    dir_order: tuple[str, ...] | None = None,
-    heading: tuple[int, int] | None = None,
-    slack: int = 4,
-) -> tuple[int, int] | None:
-    """BFS for the closest unvisited, non-blocked tile.
-
-    With `heading`, every frontier tile within `slack` extra BFS steps of the nearest one is a
-    candidate and the one pointing most along `heading` wins, so workers sharing a map fan out
-    in different directions instead of all walking to the same tile.
-    """
-    avoid_set = avoid or set()
-    order = dir_order or tuple(VALID_DIRECTIONS.keys())
-    deltas = [VALID_DIRECTIONS[d] for d in order if d in VALID_DIRECTIONS]
-    q: deque[tuple[int, int, int]] = deque([(start[0], start[1], 0)])
-    seen = {start}
-    indoor = start[0] < 64 and start[1] < 64
-    best_dist: int | None = None
-    candidates: list[tuple[int, int, int]] = []
-    while q:
-        cx, cy, dist = q.popleft()
-        if best_dist is not None and dist > best_dist + slack:
-            break
-        if (cx, cy) != start and (cx, cy) not in visited and (cx, cy) not in blocked and (cx, cy) not in avoid_set:
-            if heading is None:
-                return (cx, cy)
-            if best_dist is None:
-                best_dist = dist
-            candidates.append((cx, cy, dist))
-        for dx, dy in deltas:
-            nx, ny = cx + dx, cy + dy
-            if indoor and (nx < 0 or ny < 0):
-                continue
-            if (nx, ny) in seen or (nx, ny) in blocked:
-                continue
-            if abs(nx - start[0]) > max_radius or abs(ny - start[1]) > max_radius:
-                continue
-            seen.add((nx, ny))
-            q.append((nx, ny, dist + 1))
-    if not candidates:
-        return None
-    hx, hy = heading
-
-    def _score(c: tuple[int, int, int]) -> float:
-        return (c[0] - start[0]) * hx + (c[1] - start[1]) * hy - 0.5 * c[2]
-
-    best = max(candidates, key=_score)
-    return (best[0], best[1])
 
 
 def _map_name(map_id: int) -> str:
@@ -213,34 +172,12 @@ class FastExplorerWorker:
         self._banned_action_until: dict[tuple[int, str, str], int] = {}
 
     def _record_map_discoveries(self, state: PearlGameState) -> None:
-        if not state.game_loaded or state.ui_state != "overworld" or "map_id" not in state.overworld:
-            self._prev_stable_map_id = None
-            return
-        map_id = int(state.overworld["map_id"])
-        if map_id != self._prev_stable_map_id:
-            # Wait 1 turn after a map transition so map_events finishes loading in RAM.
-            self._prev_stable_map_id = map_id
-            return
-        px = state.overworld.get("x")
-        py = state.overworld.get("y")
-        map_name = state.overworld.get("map_name", f"Map#{map_id}")
-        for w in state.map_events.get("warps") or []:
-            dest_id = int(w["dest_map_id"])
-            if dest_id == map_id:
-                continue
-            wx, wy = int(w["x"]), int(w["y"])
-            if px is not None and py is not None and (abs(wx - int(px)) + abs(wy - int(py)) > 80):
-                # Reject stale map_events coordinates left over from a previous map.
-                continue
-            key = (map_id, wx, wy, dest_id)
-            if key not in self._recorded_warps:
-                self._recorded_warps.add(key)
-                self.memory.add_knowledge(
-                    topic="warp",
-                    fact=f"In {map_name} (Map {map_id}), warp at ({wx},{wy}) leads to {w['dest_map_name']} (Map {dest_id}).",
-                    map_id=map_id,
-                    source=f"worker:{self.memory.worker_id}",
-                )
+        self._prev_stable_map_id = record_overworld_warp_discoveries(
+            state,
+            self.memory,
+            prev_stable_map_id=self._prev_stable_map_id,
+            recorded_warps=self._recorded_warps,
+        )
 
     def _try_ring_rollback(
         self,
@@ -346,15 +283,18 @@ class FastExplorerWorker:
 
         # If opponent is already fainted or battle is in intro/victory dialogue, advance text instead of tapping FIGHT/RUN.
         if opp_hp is None or opp_hp == 0:
-            if state.game_loaded and "map_id" in state.overworld and "x" in state.overworld and "y" in state.overworld:
-                cur_pos = (int(state.overworld["map_id"]), int(state.overworld["x"]), int(state.overworld["y"]))
-                if self._battle_overworld_pos is None:
-                    self._battle_overworld_pos = cur_pos
-                if cur_pos != self._battle_overworld_pos and self._battle_turns >= 2:
-                    # Overworld coordinates moved while ui_state stayed "battle" -> stale in_battle RAM flag.
-                    self._stale_battle_detected = True
-                    self.ram._stale_battle_override = True
-                    return "stale_battle_overworld"
+            stale, self._battle_overworld_pos = probe_stale_battle(
+                self.mcp,
+                self.macros,
+                self.ram,
+                state,
+                self._battle_overworld_pos,
+                self._battle_turns,
+                self._battle_stagnant_turns,
+            )
+            if stale:
+                self._stale_battle_detected = True
+                return "stale_battle_overworld"
             party = getattr(state, "party", None) or []
             if (
                 self._battle_stagnant_turns >= 4
@@ -362,117 +302,24 @@ class FastExplorerWorker:
                 and int(party[0].get("hp", 1)) == 0
                 and any(int(p.get("hp", 0)) > 0 for p in party[1:])
             ):
-                # Lead fainted on forced switch screen: tap second/third party slot or press Down + A.
-                slot_coords = [(192, 56), (64, 104), (192, 104), (64, 152), (192, 152)]
-                alive_idx = next((i for i, p in enumerate(party[1:]) if int(p.get("hp", 0)) > 0), 0)
-                tx, ty = slot_coords[min(alive_idx, len(slot_coords) - 1)]
-                self.macros.tap_screen(tx, ty, hold_frames=6)
-                self.macros._sleep_frames(10)
-                self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
+                alive_slot = next((i + 2 for i, p in enumerate(party[1:]) if int(p.get("hp", 0)) > 0), 2)
+                battle_switch(self.macros, self.ram, alive_slot, forced_faint=True, max_attempts=1)
                 return f"battle_switch_fainted(t={self._battle_turns})"
-            if self._battle_stagnant_turns >= 12 and (self._battle_stagnant_turns % 6) == 0:
-                # Probe whether the emulator is actually in the overworld with a stale in_battle RAM flag.
-                if state.game_loaded and "map_id" in state.overworld and "x" in state.overworld and "y" in state.overworld:
-                    try:
-                        self.mcp.call_tool("inject_input", {"buttons": ["Down"], "mode": "press", "frames": 16})
-                        self.macros._sleep_frames(20)
-                        probed = self.ram.read_state()
-                        if probed.game_loaded and "map_id" in probed.overworld:
-                            probed_pos = (int(probed.overworld["map_id"]), int(probed.overworld["x"]), int(probed.overworld["y"]))
-                            cur_pos = (int(state.overworld["map_id"]), int(state.overworld["x"]), int(state.overworld["y"]))
-                            if probed_pos != cur_pos:
-                                self._stale_battle_detected = True
-                                self.ram._stale_battle_override = True
-                                return "stale_battle_overworld"
-                    except Exception:
-                        pass
-            if self._battle_stagnant_turns >= 10:
-                # Cycle recovery inputs for move-learn Yes/No prompts or stuck sub-menus.
-                phase = (self._battle_turns // 3) % 4
-                if phase == 0:
-                    self.macros.tap_screen(236, 172, hold_frames=6)
-                    self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
-                elif phase == 1:
-                    self.macros.press_sequence(["Down", "A", "A"], hold_frames=4, delay_frames=6)
-                elif phase == 2:
-                    self.macros.press_sequence(["Up", "A", "A"], hold_frames=4, delay_frames=6)
-                else:
-                    self.macros.press_sequence(["B", "B", "A"], hold_frames=4, delay_frames=6)
-            elif self._battle_stagnant_turns >= 6 and (self._battle_turns % 4) == 0:
-                # Break out of move-learn Yes/No or sub-menu loops instead of repeating the same A/A/B cadence.
-                self.macros.tap_screen(236, 172, hold_frames=6)
-                self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
-            elif self._battle_stagnant_turns >= 3:
-                self.macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=6)
-            else:
-                self.macros.press_sequence(["A", "A", "B"], hold_frames=4, delay_frames=6)
-            return f"battle_advance_text(t={self._battle_turns})"
+            return advance_battle_dialogue_step(self.macros, self._battle_turns, self._battle_stagnant_turns)
 
-        bmoves = (state.battle or {}).get("moves") or []
-        analyzer = BattleAnalyzer(self.library)
-        analysis = analyzer.analyze_battle(state)
-        rec = analysis.get("recommendation") or {}
-
-        if rec.get("action") == "switch" and self._switch_attempts < 1 and rec.get("best_switch_slot"):
-            self._switch_attempts += 1
-            sw_res = self.macros.switch_pokemon(int(rec["best_switch_slot"]))
-            if sw_res.get("switched"):
-                return f"battle_switch:slot={rec['best_switch_slot']}"
-
-        best_mv = None
-        best_slot = rec.get("best_move_slot")
-        if best_slot is not None:
-            for mv in bmoves:
-                if int(mv.get("slot", 0)) == int(best_slot) and int(mv.get("pp", 0)) > 0:
-                    best_mv = mv
-                    break
-        if best_mv is None:
-            best_score = 0.0
-            for mv in bmoves:
-                if mv.get("pp", 0) <= 0:
-                    continue
-                if mv.get("category") == "Status":
-                    continue
-                power = int(mv.get("power", 0))
-                eff_power = power if power > 0 else 30
-                score = eff_power * float(mv.get("multiplier", 1.0))
-                if score > best_score:
-                    best_score = score
-                    best_mv = mv
-
-        party = getattr(state, "party", None) or []
-        low_hp = bool(
-            party
-            and int(party[0].get("max_hp", 0)) > 0
-            and int(party[0].get("hp", 0)) * 10 < int(party[0].get("max_hp", 1)) * 4
+        outcome, self._run_attempts, self._switch_attempts = execute_heuristic_battle_turn(
+            self.macros,
+            self.ram,
+            self.library,
+            state,
+            battle_turns=self._battle_turns,
+            run_attempts=self._run_attempts,
+            switch_attempts=self._switch_attempts,
+            memory=self.memory,
+            worker_id=self.memory.worker_id,
+            recorded_matchups=self._recorded_matchups,
         )
-        run_turn_threshold = 4 if low_hp else 10
-
-        can_run = (state.battle or {}).get("is_wild") is not False
-        # Only try RUN up to 3 times per wild battle; if it fails (or in trainer battles), commit to FIGHT.
-        if best_mv is None or (can_run and self._battle_turns > run_turn_threshold and self._run_attempts < 3):
-            if best_mv is None:
-                # Zero PP or no damaging moves: mash A to use Struggle or advance text.
-                self.macros.press_sequence(["A", "A", "A"], hold_frames=4, delay_frames=6)
-                return f"battle_struggle_or_advance(t={self._battle_turns})"
-
-            # Escape prolonged wild battles via RUN, capped at 3 attempts per battle.
-            self._run_attempts += 1
-            ctrl_battle_run(self.macros, self.ram, state=state, max_attempts=1)
-            return f"battle_run(t={self._battle_turns},attempt={self._run_attempts})"
-
-        if opp and float(best_mv.get("multiplier", 1.0)) != 1.0:
-            key = (best_mv["type"], opp["species"])
-            if key not in self._recorded_matchups:
-                self._recorded_matchups.add(key)
-                self.memory.add_knowledge(
-                    topic="battle",
-                    fact=f"{best_mv['type']} moves deal {best_mv['multiplier']}x to {opp['species']}.",
-                    source=f"worker:{self.memory.worker_id}",
-                )
-
-        ctrl_battle_move(self.macros, self.ram, int(best_mv.get("slot") or 1), state=state, max_attempts=1)
-        return f"battle_move:{best_mv['name']}({best_mv.get('effectiveness', '1x')})"
+        return outcome
 
     def _try_talk_to_npc(
         self,
@@ -481,10 +328,7 @@ class FastExplorerWorker:
         blocked: set[tuple[int, int]],
     ) -> tuple[bool, str]:
         map_id = int(state.overworld["map_id"])
-        px, py = int(state.overworld["x"]), int(state.overworld["y"])
         npcs = state.map_events.get("npcs") or []
-        opposite = {"Up": "Down", "Down": "Up", "Left": "Right", "Right": "Left"}
-
         for npc in npcs:
             nid = int(npc["id"])
             if turn < self._npc_cooldown_until.get((map_id, nid), 0):
@@ -492,29 +336,12 @@ class FastExplorerWorker:
             nx, ny = int(npc["x"]), int(npc["y"])
             if self._is_action_banned(map_id, "talk_npc", f"talk_npc(#{nid}@{nx},{ny})", turn):
                 continue
-
-            # Check if already adjacent, else pick a non-blocked adjacent tile
-            adj_candidates: list[tuple[int, int, str]] = []
-            for dname, (dx, dy) in VALID_DIRECTIONS.items():
-                ax, ay = nx + dx, ny + dy
-                if (ax, ay) == (px, py):
-                    adj_candidates.insert(0, (ax, ay, opposite[dname]))
-                    break
-                if (ax, ay) not in blocked:
-                    adj_candidates.append((ax, ay, opposite[dname]))
-
-            if not adj_candidates:
+            if self.navigator is None:
+                continue
+            res = self.navigator.interact_target(nx, ny, max_steps=12, turn_num=turn, ram=self.ram)
+            if not res.get("interacted"):
                 self._npc_cooldown_until[(map_id, nid)] = turn + 15
                 continue
-
-            ax, ay, face_dir = adj_candidates[0]
-            if (ax, ay) != (px, py):
-                nav = self.macros.navigate_to(ax, ay, max_steps=12, run=False, turn_num=turn)
-                if not nav.get("arrived"):
-                    self._npc_cooldown_until[(map_id, nid)] = turn + 15
-                    continue
-
-            self.macros.press_sequence([face_dir, "A", "A", "A"], hold_frames=4, delay_frames=6)
             after = self.ram.read_state()
             if after.game_loaded and after.story_flags_count > state.story_flags_count:
                 self._npc_no_progress_count[(map_id, nid)] = 0
@@ -597,31 +424,15 @@ class FastExplorerWorker:
     def _detect_map_cycle(
         self, map_id: int, turn: int, *, px: int = 0, py: int = 0, warps: list[dict[str, Any]] | None = None
     ) -> str | None:
-        """Ban a border/warp after bouncing A<->B repeatedly (never ban the only exit of an indoor room)."""
-        if self._map_history and self._map_history[-1] == map_id:
-            return None
-        self._map_history.append(map_id)
-        hist = list(self._map_history)
-        if len(hist) < 6:
-            return None
-        transitions = list(zip(hist, hist[1:]))
-        prev_map = hist[-2]
-        back = sum(1 for t in transitions if t == (prev_map, map_id))
-        forth = sum(1 for t in transitions if t == (map_id, prev_map))
-        if back >= 3 and forth >= 2:
-            indoor_dead_end = (px < 64 and py < 64) and (not warps or len(warps) <= 1)
-            if indoor_dead_end:
-                # We are inside a dead-end room: ban re-entering this room from outside, NOT exiting it!
-                self._banned_transition_until[(prev_map, map_id)] = turn + 150
-                self._map_history.clear()
-                self._map_history.append(map_id)
-                return f"cycle_ban({prev_map}->{map_id})"
-            # Stay on the map we just arrived in; forbid returning to prev_map for a while.
-            self._banned_transition_until[(map_id, prev_map)] = turn + 150
-            self._map_history.clear()
-            self._map_history.append(map_id)
-            return f"cycle_ban({map_id}->{prev_map})"
-        return None
+        return detect_map_pingpong(
+            self._map_history,
+            map_id,
+            turn,
+            px=px,
+            py=py,
+            warps=warps,
+            banned_transition_until=self._banned_transition_until,
+        )
 
     def _try_cross_open_border(
         self,
@@ -713,78 +524,35 @@ class FastExplorerWorker:
                 self._locked_turns = 0
                 self._ban_recent_lock_triggers(turn)
                 return "load_state", rb
-        if self._overworld_blocked_streak >= 6 and (self._overworld_blocked_streak % 6) == 0:
-            seq = ["B", "B"] if (self._overworld_blocked_streak % 12) == 6 else ["A", "A"]
-            self.macros.press_sequence(seq, hold_frames=4, delay_frames=6)
+        if recover_blocked_overworld_streak(self.macros, self.memory, map_id, px, py, self._overworld_blocked_streak):
             if self._last_npc_talked is not None:
                 npc_map, npc_id, npc_turn = self._last_npc_talked
                 if (turn - npc_turn) <= 20:
                     self._npc_cooldown_until[(npc_map, npc_id)] = turn + 600
-            if hasattr(self.memory, "unmark_blocked_tile"):
-                for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
-                    self.memory.unmark_blocked_tile(map_id, px + dx, py + dy)
         raw_warps = state.map_events.get("warps") or []
         cycle_note = self._detect_map_cycle(map_id, turn, px=px, py=py, warps=raw_warps)
-        # Outdoor maps share world coordinates: pool tiles across map ids (see MemoryStore docs).
-        if hasattr(self.memory, "get_exploration_tiles"):
-            visited, blocked = self.memory.get_exploration_tiles(map_id, px, py, swarm=False)
-            blocked = set(blocked)
-        else:
-            visited = self.memory.get_visited_tiles(map_id)
-            blocked = set(self.memory.get_blocked_tiles(map_id))
-        terrain = getattr(state, "terrain", None) or {}
-        blocked |= {
-            (int(t[0]), int(t[1]))
-            for t in ((terrain.get("blocked_tiles") or []) + (terrain.get("water_tiles") or []))
-        }
+        visited, blocked, terrain = collect_exploration_grid(state, self.memory, map_id, px, py)
         visited_maps = self.memory.get_visited_maps()
-        warps = state.map_events.get("warps") or []
-        warps = [w for w in warps if not self._is_banned(map_id, int(w["dest_map_id"]), turn)]
+        warps = [w for w in raw_warps if not self._is_banned(map_id, int(w["dest_map_id"]), turn)]
 
-        warp_target: tuple[int, int] | None = None
-        warp_dest: int | None = None
-        # 1. Highest priority: enter any warp leading to an unvisited map (unless on cooldown or banned)!
-        #    frontier_explorer defers warps on large maps so it sweeps unvisited tiles first.
         allow_unvisited_warp = self._role != "frontier_explorer" or len(visited) < 40 or tick.turns_since_progress >= 8
-        if allow_unvisited_warp:
-            for w in warps:
-                wpos = (int(w["x"]), int(w["y"]))
-                cooldown = self._failed_warps_until.get((map_id, wpos[0], wpos[1]), 0)
-                dest = int(w["dest_map_id"])
-                warp_sig = f"warp({wpos[0]},{wpos[1]})->{w.get('dest_map_name') or ''}"
-                if (
-                    not _dest_already_visited(self._warp_arrivals.get(dest, dest), visited_maps)
-                    and wpos not in blocked
-                    and turn >= cooldown
-                    and not self._is_action_banned(map_id, "enter_warp", warp_sig, turn)
-                ):
-                    warp_target = wpos
-                    warp_dest = dest
-                    break
-
-        # 2. Anti-loop escape: only warp out if inside a small/indoor room (< 100 visited tiles)
-        #    and avoid immediately bouncing back to the map we just came from.
-        if warp_target is None and tick.turns_since_progress >= 8 and warps and len(visited) < 100:
-            candidates = [
-                w
-                for w in warps
-                if (int(w["x"]), int(w["y"])) not in blocked
-                and turn >= self._failed_warps_until.get((map_id, int(w["x"]), int(w["y"])), 0)
-            ]
-            if candidates:
-                recent_back = (turn - self._last_warp_turn) < 20 and self._last_warp_from_map is not None
-                hard_back_cooldown = (turn - self._last_warp_turn) < 12 and self._last_warp_from_map is not None
-                non_back = [w for w in candidates if not (recent_back and int(w["dest_map_id"]) == self._last_warp_from_map)]
-                # Never bounce right back through the only exit within 12 turns, even if turns_since_progress >= 25.
-                pool = non_back if non_back else (
-                    candidates if (not hard_back_cooldown and (not recent_back or tick.turns_since_progress >= 25)) else []
-                )
-                if pool:
-                    # Prefer warps leading to larger/outdoor maps (e.g. Twinleaf Town) over dead-end rooms.
-                    pool.sort(key=lambda w: len(self.memory.get_visited_tiles(int(w["dest_map_id"]))), reverse=True)
-                    chosen = pool[0]
-                    warp_target = (int(chosen["x"]), int(chosen["y"]))
-                    warp_dest = int(chosen["dest_map_id"])
+        warp_target, warp_dest = select_warp_target(
+            map_id,
+            warps,
+            visited_maps=visited_maps,
+            blocked=blocked,
+            failed_warps_until=self._failed_warps_until,
+            action_banned_fn=self._is_action_banned,
+            warp_arrivals=self._warp_arrivals,
+            dest_visited_fn=_dest_already_visited,
+            memory=self.memory,
+            turn=turn,
+            turns_since_progress=tick.turns_since_progress,
+            last_warp_from_map=self._last_warp_from_map,
+            last_warp_turn=self._last_warp_turn,
+            visited_count=len(visited),
+            allow_unvisited_warp=allow_unvisited_warp,
+        )
 
         executed = False
         action_name = "move_steps"
@@ -828,48 +596,20 @@ class FastExplorerWorker:
                 executed = True
 
         if not executed and self._post_rollback_roam_turns <= 0:
-            # Avoid picking known warp tiles to already-visited maps or recently failed nav targets as frontiers.
-            avoid_warps = {
-                (int(w["x"]), int(w["y"]))
-                for w in warps
-                if int(w["dest_map_id"]) in visited_maps
-            }
-            for (amid, ax, ay), until_turn in list(self._avoid_nav_until.items()):
-                if turn >= until_turn:
-                    del self._avoid_nav_until[(amid, ax, ay)]
-                elif amid == map_id:
-                    avoid_warps.add((ax, ay))
-            for ledge in (terrain.get("ledge_tiles") or []):
-                if len(ledge) >= 2:
-                    avoid_warps.add((int(ledge[0]), int(ledge[1])))
-            frontier_border_edges: set[tuple[int, int, str]] = set()
-            # Avoid wandering backward across lower-tier or banned open borders during local BFS.
-            if self.library is not None:
-                cur_tier = map_tier(map_id)
-                for ob in self.library.get_open_borders(map_id):
-                    tid = int(ob["target_map_id"])
-                    if map_tier(tid) < cur_tier or self._is_banned(map_id, tid, turn):
-                        bdir = str(ob.get("direction") or "")
-                        x_lo, x_hi = int(ob["x_range"][0]), int(ob["x_range"][1])
-                        y_lo, y_hi = int(ob["y_range"][0]), int(ob["y_range"][1])
-                        for bx in range(min(x_lo, x_hi), max(x_lo, x_hi) + 1):
-                            for by in range(min(y_lo, y_hi), max(y_lo, y_hi) + 1):
-                                avoid_warps.add((bx, by))
-                                if bdir:
-                                    frontier_border_edges.add((bx, by, bdir))
-            # Keep away from borders whose crossing is currently banned (anti ping-pong).
-            for (fmap, tmap), tiles in self._crossing_targets.items():
-                if fmap == map_id and self._is_banned(fmap, tmap, turn):
-                    for cx, cy in tiles:
-                        for ox in range(-2, 3):
-                            for oy in range(-2, 3):
-                                avoid_warps.add((cx + ox, cy + oy))
-            for axis, sign, val in self._oob_limits.get(map_id, []):
-                for ax_ in range(px - 40, px + 41):
-                    for ay_ in range(py - 40, py + 41):
-                        c = ax_ if axis == "x" else ay_
-                        if (c - val) * sign >= 0:
-                            avoid_warps.add((ax_, ay_))
+            avoid_warps, frontier_border_edges = build_frontier_avoid_set(
+                map_id,
+                px,
+                py,
+                warps=warps,
+                visited_maps=visited_maps,
+                terrain=terrain,
+                library=self.library,
+                avoid_nav_until=self._avoid_nav_until,
+                turn=turn,
+                is_banned_fn=self._is_banned,
+                crossing_targets=self._crossing_targets,
+                oob_limits=self._oob_limits,
+            )
             if hasattr(self.memory, "get_exploration_tiles"):
                 swarm_visited, _ = self.memory.get_exploration_tiles(map_id, px, py, swarm=True)
             elif hasattr(self.memory, "get_swarm_visited_tiles"):
@@ -964,33 +704,15 @@ class FastExplorerWorker:
         target_pos: tuple[int, int] | None = None,
         direction: str | None = None,
     ) -> None:
-        """Record seamless outdoor map_changed transitions into shared Knowledge Base."""
-        try:
-            parts = reason.split(":", 1)[1].split("->")
-            from_id, to_id = int(parts[0]), int(parts[1])
-        except (IndexError, ValueError):
-            return
-        if (from_id, to_id) in self._recorded_borders:
-            return
-        self._recorded_borders.add((from_id, to_id))
-        from_name = state.overworld.get("map_name") or f"Map#{from_id}"
-        to_name = self.ram._resolve_map_name(to_id) if hasattr(self.ram, "_resolve_map_name") else f"Map#{to_id}"
-        if direction:
-            dir_hint = direction
-        elif target_pos is not None:
-            dx = target_pos[0] - start_pos[0]
-            dy = target_pos[1] - start_pos[1]
-            if abs(dx) >= abs(dy):
-                dir_hint = "East" if dx > 0 else "West"
-            else:
-                dir_hint = "South" if dy > 0 else "North"
-        else:
-            dir_hint = "across border"
-        self.memory.add_knowledge(
-            topic="map_border",
-            fact=f"From {from_name} (Map {from_id}), heading {dir_hint} near ({start_pos[0]},{start_pos[1]}) leads to {to_name} (Map {to_id}).",
-            map_id=from_id,
-            source=f"worker:{self.memory.worker_id}",
+        record_border_transition(
+            self.ram,
+            self.memory,
+            state,
+            reason,
+            start_pos,
+            target_pos=target_pos,
+            direction=direction,
+            recorded_borders=self._recorded_borders,
         )
 
     def step(self, turn: int) -> dict[str, Any]:

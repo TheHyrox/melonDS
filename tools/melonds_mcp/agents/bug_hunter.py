@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
-from ollama_agent import (
+from llm_client import (
     MCPStdioClient,
     OllamaClient,
     build_prompt_tool_system,

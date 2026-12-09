@@ -292,24 +292,24 @@ def test_live_melonds() -> None:
 def test_ollama_agent_helpers() -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
-    import ollama_agent
+    import llm_client
     import server
 
-    ollama_tools = ollama_agent.mcp_tools_to_ollama(server.TOOLS)
+    ollama_tools = llm_client.mcp_tools_to_ollama(server.TOOLS)
     assert len(ollama_tools) == len(server.TOOLS)
     assert ollama_tools[0]["type"] == "function"
     assert "name" in ollama_tools[0]["function"]
 
-    parsed = ollama_agent.parse_prompt_tool_calls(
+    parsed = llm_client.parse_prompt_tool_calls(
         'Let me check.\n<tool_call>{"name": "get_status", "arguments": {}}</tool_call>'
     )
     assert parsed == [{"name": "get_status", "arguments": {}}]
 
-    parsed_fenced = ollama_agent.parse_prompt_tool_calls(
+    parsed_fenced = llm_client.parse_prompt_tool_calls(
         '```json\n{"name": "take_screenshot", "arguments": {"screen": "top"}}\n```'
     )
     assert parsed_fenced == [{"name": "take_screenshot", "arguments": {"screen": "top"}}]
-    print("[PASS] Ollama agent helper tests (tool schema conversion + <tool_call> parser)")
+    print("[PASS] LLM client helper tests (tool schema conversion + <tool_call> parser)")
 
 
 def main() -> int:

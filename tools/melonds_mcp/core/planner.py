@@ -36,7 +36,7 @@ from llm_client import (
     mcp_tools_to_ollama,
 )
 from memory_store import MemoryStore
-from navigator import OverworldNavigator
+from navigator import OverworldNavigator, _find_nearest_frontier
 from pokemon_pearl_ram import PearlGameState, PokemonPearlRAMReader
 from state_builder import (
     AGENT_TOOLS,
@@ -375,7 +375,6 @@ def run_reflection(
             else:
                 visited_set = memory.get_visited_tiles(cur_mid)
                 blocked_set = memory.get_blocked_tiles(cur_mid)
-            from fast_explorer import _find_nearest_frontier
             frontier = _find_nearest_frontier((px, py), visited_set, blocked_set, max_radius=30)
             warps_str = ", ".join(
                 f"({w['x']},{w['y']})->{w.get('dest_map_name', w.get('dest_map_id'))}"

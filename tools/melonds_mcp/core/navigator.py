@@ -8,10 +8,12 @@ caves, gatehouses) and verifies every map transition directly against RAM.
 
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 from typing import Any
 
 from action_macros import VALID_DIRECTIONS, _canonical_direction
+from map_tiers import map_tier
 
 
 def _match_by_name_or_id(
@@ -449,9 +451,11 @@ class OverworldNavigator:
         y: int,
         max_steps: int = 30,
         turn_num: int = 0,
+        ram: Any | None = None,
     ) -> dict[str, Any]:
         """Walk adjacent to (x, y), face it, and press A to interact."""
-        state = self.macros.ram.read_state()
+        ram_reader = ram or self.macros.ram
+        state = ram_reader.read_state()
         if not state.game_loaded or state.ui_state != "overworld":
             return {"interacted": False, "reason": f"not_in_overworld:{state.ui_state}"}
 
@@ -481,7 +485,7 @@ class OverworldNavigator:
                 }
 
         self.macros.press_sequence([face_dir, "A"], hold_frames=4, delay_frames=6)
-        after = self.macros.ram.read_state()
+        after = ram_reader.read_state()
         return {
             "interacted": True,
             "target": {"x": tx, "y": ty},
@@ -528,6 +532,325 @@ def format_typed_exits(state: Any, library: Any, memory: Any) -> list[str]:
     return lines
 
 
+def _find_nearest_frontier(
+    start: tuple[int, int],
+    visited: set[tuple[int, int]],
+    blocked: set[tuple[int, int]],
+    max_radius: int = 18,
+    avoid: set[tuple[int, int]] | None = None,
+    dir_order: tuple[str, ...] | None = None,
+    heading: tuple[int, int] | None = None,
+    slack: int = 4,
+) -> tuple[int, int] | None:
+    """BFS for the closest unvisited, non-blocked tile.
+
+    With `heading`, every frontier tile within `slack` extra BFS steps of the nearest one is a
+    candidate and the one pointing most along `heading` wins, so workers sharing a map fan out
+    in different directions instead of all walking to the same tile.
+    """
+    avoid_set = avoid or set()
+    order = dir_order or tuple(VALID_DIRECTIONS.keys())
+    deltas = [VALID_DIRECTIONS[d] for d in order if d in VALID_DIRECTIONS]
+    q: deque[tuple[int, int, int]] = deque([(start[0], start[1], 0)])
+    seen = {start}
+    indoor = start[0] < 64 and start[1] < 64
+    best_dist: int | None = None
+    candidates: list[tuple[int, int, int]] = []
+    while q:
+        cx, cy, dist = q.popleft()
+        if best_dist is not None and dist > best_dist + slack:
+            break
+        if (cx, cy) != start and (cx, cy) not in visited and (cx, cy) not in blocked and (cx, cy) not in avoid_set:
+            if heading is None:
+                return (cx, cy)
+            if best_dist is None:
+                best_dist = dist
+            candidates.append((cx, cy, dist))
+        for dx, dy in deltas:
+            nx, ny = cx + dx, cy + dy
+            if indoor and (nx < 0 or ny < 0):
+                continue
+            if (nx, ny) in seen or (nx, ny) in blocked:
+                continue
+            if abs(nx - start[0]) > max_radius or abs(ny - start[1]) > max_radius:
+                continue
+            seen.add((nx, ny))
+            q.append((nx, ny, dist + 1))
+    if not candidates:
+        return None
+    hx, hy = heading
+
+    def _score(c: tuple[int, int, int]) -> float:
+        return (c[0] - start[0]) * hx + (c[1] - start[1]) * hy - 0.5 * c[2]
+
+    best = max(candidates, key=_score)
+    return (best[0], best[1])
+
+
+def collect_exploration_grid(
+    state: Any,
+    memory: Any,
+    map_id: int,
+    px: int,
+    py: int,
+) -> tuple[set[tuple[int, int]], set[tuple[int, int]], dict[str, Any]]:
+    """Return `(visited, blocked, terrain)` for `(map_id, px, py)` with live terrain obstacles merged."""
+    if hasattr(memory, "get_exploration_tiles"):
+        visited, blk = memory.get_exploration_tiles(map_id, px, py, swarm=False)
+        blocked = set(blk)
+    else:
+        visited = memory.get_visited_tiles(map_id)
+        blocked = set(memory.get_blocked_tiles(map_id))
+    terrain = getattr(state, "terrain", None) or {}
+    blocked |= {
+        (int(t[0]), int(t[1]))
+        for t in ((terrain.get("blocked_tiles") or []) + (terrain.get("water_tiles") or []))
+    }
+    return visited, blocked, terrain
+
+
+def recover_blocked_overworld_streak(
+    macros: Any,
+    memory: Any,
+    map_id: int,
+    px: int,
+    py: int,
+    blocked_streak: int,
+) -> bool:
+    """Press A/B and clear stale adjacent blocked-tile memory every 6 blocked overworld turns."""
+    if blocked_streak < 6 or (blocked_streak % 6) != 0:
+        return False
+    seq = ["B", "B"] if (blocked_streak % 12) == 6 else ["A", "A"]
+    macros.press_sequence(seq, hold_frames=4, delay_frames=6)
+    if hasattr(memory, "unmark_blocked_tile"):
+        for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+            memory.unmark_blocked_tile(map_id, px + dx, py + dy)
+    return True
+
+
+def detect_map_pingpong(
+    map_history: deque[int],
+    map_id: int,
+    turn: int,
+    *,
+    px: int = 0,
+    py: int = 0,
+    warps: list[dict[str, Any]] | None = None,
+    banned_transition_until: dict[tuple[int, int], int],
+) -> str | None:
+    """Ban a border/warp after bouncing A<->B repeatedly (never ban the only exit of an indoor room)."""
+    if map_history and map_history[-1] == map_id:
+        return None
+    map_history.append(map_id)
+    hist = list(map_history)
+    if len(hist) < 6:
+        return None
+    transitions = list(zip(hist, hist[1:]))
+    prev_map = hist[-2]
+    back = sum(1 for t in transitions if t == (prev_map, map_id))
+    forth = sum(1 for t in transitions if t == (map_id, prev_map))
+    if back >= 3 and forth >= 2:
+        indoor_dead_end = (px < 64 and py < 64) and (not warps or len(warps) <= 1)
+        if indoor_dead_end:
+            banned_transition_until[(prev_map, map_id)] = turn + 150
+            map_history.clear()
+            map_history.append(map_id)
+            return f"cycle_ban({prev_map}->{map_id})"
+        banned_transition_until[(map_id, prev_map)] = turn + 150
+        map_history.clear()
+        map_history.append(map_id)
+        return f"cycle_ban({map_id}->{prev_map})"
+    return None
+
+
+def select_warp_target(
+    map_id: int,
+    warps: list[dict[str, Any]],
+    *,
+    visited_maps: set[int],
+    blocked: set[tuple[int, int]],
+    failed_warps_until: dict[tuple[int, int, int], int],
+    action_banned_fn: Any,
+    warp_arrivals: dict[int, int],
+    dest_visited_fn: Any,
+    memory: Any,
+    turn: int,
+    turns_since_progress: int,
+    last_warp_from_map: int | None,
+    last_warp_turn: int,
+    visited_count: int,
+    allow_unvisited_warp: bool,
+) -> tuple[tuple[int, int] | None, int | None]:
+    """Select an unvisited warp or an anti-ping-pong indoor exit warp."""
+    if allow_unvisited_warp:
+        for w in warps:
+            wpos = (int(w["x"]), int(w["y"]))
+            cooldown = failed_warps_until.get((map_id, wpos[0], wpos[1]), 0)
+            dest = int(w["dest_map_id"])
+            warp_sig = f"warp({wpos[0]},{wpos[1]})->{w.get('dest_map_name') or ''}"
+            if (
+                not dest_visited_fn(warp_arrivals.get(dest, dest), visited_maps)
+                and wpos not in blocked
+                and turn >= cooldown
+                and not action_banned_fn(map_id, "enter_warp", warp_sig, turn)
+            ):
+                return wpos, dest
+
+    if turns_since_progress >= 8 and warps and visited_count < 100:
+        candidates = [
+            w
+            for w in warps
+            if (int(w["x"]), int(w["y"])) not in blocked
+            and turn >= failed_warps_until.get((map_id, int(w["x"]), int(w["y"])), 0)
+        ]
+        if candidates:
+            recent_back = (turn - last_warp_turn) < 20 and last_warp_from_map is not None
+            hard_back_cooldown = (turn - last_warp_turn) < 12 and last_warp_from_map is not None
+            non_back = [w for w in candidates if not (recent_back and int(w["dest_map_id"]) == last_warp_from_map)]
+            pool = non_back if non_back else (
+                candidates if (not hard_back_cooldown and (not recent_back or turns_since_progress >= 25)) else []
+            )
+            if pool:
+                pool.sort(key=lambda w: len(memory.get_visited_tiles(int(w["dest_map_id"]))), reverse=True)
+                chosen = pool[0]
+                return (int(chosen["x"]), int(chosen["y"])), int(chosen["dest_map_id"])
+    return None, None
+
+
+def build_frontier_avoid_set(
+    map_id: int,
+    px: int,
+    py: int,
+    *,
+    warps: list[dict[str, Any]],
+    visited_maps: set[int],
+    terrain: dict[str, Any],
+    library: Any,
+    avoid_nav_until: dict[tuple[int, int, int], int],
+    turn: int,
+    is_banned_fn: Any,
+    crossing_targets: dict[tuple[int, int], set[tuple[int, int]]],
+    oob_limits: dict[int, list[tuple[str, int, int]]],
+) -> tuple[set[tuple[int, int]], set[tuple[int, int, str]]]:
+    """Compute `(avoid_tiles, frontier_border_edges)` for local frontier BFS."""
+    avoid_warps = {
+        (int(w["x"]), int(w["y"]))
+        for w in warps
+        if int(w["dest_map_id"]) in visited_maps
+    }
+    for (amid, ax, ay), until_turn in list(avoid_nav_until.items()):
+        if turn >= until_turn:
+            del avoid_nav_until[(amid, ax, ay)]
+        elif amid == map_id:
+            avoid_warps.add((ax, ay))
+    for ledge in (terrain.get("ledge_tiles") or []):
+        if len(ledge) >= 2:
+            avoid_warps.add((int(ledge[0]), int(ledge[1])))
+    frontier_border_edges: set[tuple[int, int, str]] = set()
+    if library is not None:
+        cur_tier = map_tier(map_id)
+        for ob in library.get_open_borders(map_id):
+            tid = int(ob["target_map_id"])
+            if map_tier(tid) < cur_tier or is_banned_fn(map_id, tid, turn):
+                bdir = str(ob.get("direction") or "")
+                x_lo, x_hi = int(ob["x_range"][0]), int(ob["x_range"][1])
+                y_lo, y_hi = int(ob["y_range"][0]), int(ob["y_range"][1])
+                for bx in range(min(x_lo, x_hi), max(x_lo, x_hi) + 1):
+                    for by in range(min(y_lo, y_hi), max(y_lo, y_hi) + 1):
+                        avoid_warps.add((bx, by))
+                        if bdir:
+                            frontier_border_edges.add((bx, by, bdir))
+    for (fmap, tmap), tiles in crossing_targets.items():
+        if fmap == map_id and is_banned_fn(fmap, tmap, turn):
+            for cx, cy in tiles:
+                for ox in range(-2, 3):
+                    for oy in range(-2, 3):
+                        avoid_warps.add((cx + ox, cy + oy))
+    for axis, sign, val in oob_limits.get(map_id, []):
+        for ax_ in range(px - 40, px + 41):
+            for ay_ in range(py - 40, py + 41):
+                c = ax_ if axis == "x" else ay_
+                if (c - val) * sign >= 0:
+                    avoid_warps.add((ax_, ay_))
+    return avoid_warps, frontier_border_edges
+
+
+def record_border_transition(
+    ram: Any,
+    memory: Any,
+    state: Any,
+    reason: str,
+    start_pos: tuple[int, int],
+    *,
+    target_pos: tuple[int, int] | None = None,
+    direction: str | None = None,
+    recorded_borders: set[tuple[int, int]],
+) -> None:
+    """Record seamless outdoor map_changed transitions into shared Knowledge Base."""
+    try:
+        parts = reason.split(":", 1)[1].split("->")
+        from_id, to_id = int(parts[0]), int(parts[1])
+    except (IndexError, ValueError):
+        return
+    if (from_id, to_id) in recorded_borders:
+        return
+    recorded_borders.add((from_id, to_id))
+    from_name = state.overworld.get("map_name") or f"Map#{from_id}"
+    to_name = ram._resolve_map_name(to_id) if hasattr(ram, "_resolve_map_name") else f"Map#{to_id}"
+    if direction:
+        dir_hint = direction
+    elif target_pos is not None:
+        dx = target_pos[0] - start_pos[0]
+        dy = target_pos[1] - start_pos[1]
+        if abs(dx) >= abs(dy):
+            dir_hint = "East" if dx > 0 else "West"
+        else:
+            dir_hint = "South" if dy > 0 else "North"
+    else:
+        dir_hint = "across border"
+    memory.add_knowledge(
+        topic="map_border",
+        fact=f"From {from_name} (Map {from_id}), heading {dir_hint} near ({start_pos[0]},{start_pos[1]}) leads to {to_name} (Map {to_id}).",
+        map_id=from_id,
+        source=f"worker:{memory.worker_id}",
+    )
+
+
+def record_overworld_warp_discoveries(
+    state: Any,
+    memory: Any,
+    *,
+    prev_stable_map_id: int | None,
+    recorded_warps: set[tuple[int, int, int, int]],
+) -> int | None:
+    """Record stabilized overworld warp discoveries into shared MemoryStore; returns updated stable map_id."""
+    if not state.game_loaded or state.ui_state != "overworld" or "map_id" not in state.overworld:
+        return None
+    map_id = int(state.overworld["map_id"])
+    if map_id != prev_stable_map_id:
+        return map_id
+    px = state.overworld.get("x")
+    py = state.overworld.get("y")
+    map_name = state.overworld.get("map_name", f"Map#{map_id}")
+    for w in state.map_events.get("warps") or []:
+        dest_id = int(w["dest_map_id"])
+        if dest_id == map_id:
+            continue
+        wx, wy = int(w["x"]), int(w["y"])
+        if px is not None and py is not None and (abs(wx - int(px)) + abs(wy - int(py)) > 80):
+            continue
+        key = (map_id, wx, wy, dest_id)
+        if key not in recorded_warps:
+            recorded_warps.add(key)
+            memory.add_knowledge(
+                topic="warp",
+                fact=f"In {map_name} (Map {map_id}), warp at ({wx},{wy}) leads to {w['dest_map_name']} (Map {dest_id}).",
+                map_id=map_id,
+                source=f"worker:{memory.worker_id}",
+            )
+    return map_id
+
+
 def find_frontier_fallback(
     state: Any,
     memory: Any,
@@ -542,8 +865,6 @@ def find_frontier_fallback(
     if cur_mid is None or px is None or py is None:
         return None
     try:
-        from fast_explorer import _find_nearest_frontier
-
         if hasattr(memory, "get_exploration_tiles"):
             vis_fb, blk_fb = memory.get_exploration_tiles(int(cur_mid), int(px), int(py), swarm=False)
         else:

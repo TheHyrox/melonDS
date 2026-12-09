@@ -18,7 +18,7 @@ from battle_engine import BattleAnalyzer
 from library import GameLibrary
 from map_tiers import map_tier
 from memory_store import MemoryStore
-from navigator import format_typed_exits
+from navigator import _find_nearest_frontier, format_typed_exits
 from pokemon_pearl_ram import PearlGameState, render_local_ascii_map
 from team_architect import TeamArchitect
 from watchdog import ProgressWatchdog, WatchdogTick
@@ -748,7 +748,6 @@ def build_turn_prompt(
             blocked_tiles=blocked,
         )
         lines.extend(["", "## Local Map", ascii_map])
-        from fast_explorer import _find_nearest_frontier
 
         def _adj_blocked(dname: str, dx: int, dy: int) -> bool:
             npos = (px + dx, py + dy)

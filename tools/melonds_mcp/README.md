@@ -14,7 +14,7 @@ Model Context Protocol (MCP) connector for **melonDS**, enabling AI agents (**ag
 ## Directory Layout
 
 - `server.py` — Stdio MCP bridge (pure Python 3 stdlib, connects to melonDS on `127.0.0.1:7878`)
-- `core/` — `ollama_agent.py`, `game_profiles.py`, `pokemon_pearl_ram.py`, `library.py`, `battle_engine.py`, `action_macros.py`, `memory_store.py`, `watchdog.py`
+- `core/` — `llm_client.py`, `game_profiles.py`, `pokemon_pearl_ram.py`, `library.py`, `battle_engine.py`, `action_macros.py`, `memory_store.py`, `watchdog.py`
 - `agents/` — `play_agent.py`, `fast_explorer.py`, `swarm_runner.py`, `restart_swarm.py`, `bug_hunter.py`
 - `training/` — `export_training_data.py`, `colab_setup.sh`, `colab_pokemon_ai.ipynb` (SQLite → JSONL + Colab QLoRA 14B pipeline)
 - `ui/` — `map_visualizer.py`, `dashboard.py`
@@ -50,18 +50,13 @@ claude mcp add melonds -- python3 /Users/hyrox/Documents/Code/melonDS/tools/melo
 Add the same `melonds` entry under `"mcpServers"` in your `claude_desktop_config.json` or `~/.gemini/settings.json`.
 
 ### Ollama (Qwen3-VL 8B / Vision Models)
-Pull the vision model and run the included bridge (`ollama_agent.py`), which connects Ollama `/api/chat` to `server.py` over MCP stdio and automatically routes `take_screenshot` PNGs into the model's vision input:
+Pull the vision model and run `agents/play_agent.py`, which uses `core/llm_client.py` to connect Ollama `/api/chat` to melonDS and optionally routes `take_screenshot` PNGs into the model's vision input:
 
 ```bash
 ollama pull qwen3-vl:8b
 
-# Interactive session
-python3 tools/melonds_mcp/core/ollama_agent.py --model qwen3-vl:8b
-
-# Single prompt
-python3 tools/melonds_mcp/core/ollama_agent.py \
-  --model qwen3-vl:8b \
-  --prompt "Take a screenshot of melonDS and describe what is on screen."
+# Interactive autonomous play with screenshots
+python3 tools/melonds_mcp/agents/play_agent.py --model qwen3-vl:8b
 ```
 
 ### Autonomous Play / Swarm / Multi-Provider / Colab Training
