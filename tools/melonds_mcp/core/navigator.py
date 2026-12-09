@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from action_macros import VALID_DIRECTIONS, _canonical_direction
+from game_profiles import get_profile
 from map_tiers import map_tier
 
 
@@ -1060,9 +1061,16 @@ def resolve_overworld_stuck_call(
                     tname = fb["name"]
                     targs = fb["arguments"]
                 elif warps and (tname != "enter_warp" or missing_coords):
+                    try:
+                        home_id = get_profile(getattr(state, "profile_id", None) or "pearl_usa_rev5").home_town_map_id
+                    except KeyError:
+                        home_id = None
                     w0 = sorted(
                         warps,
-                        key=lambda w: (0 if int(w["dest_map_id"]) == 411 else 1, -len(memory.get_visited_tiles(int(w["dest_map_id"])))),
+                        key=lambda w: (
+                            0 if (home_id is not None and int(w["dest_map_id"]) == int(home_id)) else 1,
+                            -len(memory.get_visited_tiles(int(w["dest_map_id"]))),
+                        ),
                     )[0]
                     tname = "enter_warp"
                     targs = {"x": int(w0["x"]), "y": int(w0["y"]), "max_steps": 20}

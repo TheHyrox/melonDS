@@ -97,6 +97,51 @@ DEFAULT_BATTLE_BAG_POCKET_COORDS: dict[str, tuple[int, int]] = {
 
 DEFAULT_BATTLE_BAG_USE_COORDS: tuple[int, int] = (128, 168)
 
+DEFAULT_BATTLE_BAG_ITEM_SLOT_COORDS: tuple[tuple[int, int], ...] = (
+    (64, 48),
+    (192, 48),
+    (64, 96),
+    (192, 96),
+    (64, 144),
+    (192, 144),
+)
+
+DEFAULT_BATTLE_BAG_NEXT_PAGE_COORDS: tuple[int, int] = (168, 168)
+
+SINNOH_MILESTONES: tuple[tuple[int, tuple[str, ...], str, tuple[str, ...]], ...] = (
+    (0, ("Twinleaf Town", "Twinleaf House", "Player's House", "Rival's House"),
+     "Exit Twinleaf Town heading NORTH (Up) to Route 201.", ("south",)),
+    (0, ("Route 201", "Lake Verity"),
+     "Walk EAST (Right) on Route 201 to reach Sandgem Town (West is Lake Verity, a dead end after the starter).", ("west",)),
+    (0, ("Sandgem Town", "Professor Rowan's Lab"),
+     "Visit Professor Rowan's Lab / Poké Mart in Sandgem Town, then head NORTH (Up) onto Route 202.", ("south",)),
+    (0, ("Route 202",),
+     "Push NORTH (Up) through Route 202 to reach Jubilife City.", ("south",)),
+    (0, ("Jubilife City", "Jubilife TV", "Trainers' School", "Pokétch Co."),
+     "Get the Pokétch in Jubilife City, then head EAST (Right) to Route 203 -> Oreburgh Gate -> Oreburgh City.", ("west",)),
+    (0, ("Route 203", "Oreburgh Gate"),
+     "Head EAST (Right) through Route 203 and Oreburgh Gate to reach Oreburgh City (1st Gym).", ("west",)),
+)
+
+PEARL_MAP_FRONTIER_AVOID_Y_MIN: dict[int, int] = {342: 864}
+
+PEARL_MAP_STUCK_HINTS: dict[int, tuple[dict[str, Any], ...]] = {
+    342: (
+        {
+            "min_y": 857,
+            "hint": "[HINT: You are in the southern entrance corridor of Route 201 (trees block East/West until y<=855). Push NORTH (Up) first until y<=855, then call go_to_connected_map(target_map_name=\"Sandgem Town\")!]",
+        },
+        {
+            "hint": "[HINT: You are on Route 201 (Map 342). Call go_to_connected_map(target_map_name=\"Sandgem Town\") to head EAST!]",
+        },
+    ),
+    411: (
+        {
+            "hint": "[HINT: All houses in Twinleaf Town are already visited. Do NOT re-enter house doors — call go_to_connected_map(target_map_name=\"Route 201\") to head NORTH!]",
+        },
+    ),
+}
+
 
 @dataclass
 class GameProfile:
@@ -124,6 +169,17 @@ class GameProfile:
         default_factory=lambda: dict(DEFAULT_BATTLE_BAG_POCKET_COORDS)
     )
     battle_bag_use_coords: tuple[int, int] = DEFAULT_BATTLE_BAG_USE_COORDS
+    battle_bag_item_slot_coords: tuple[tuple[int, int], ...] = DEFAULT_BATTLE_BAG_ITEM_SLOT_COORDS
+    battle_bag_next_page_coords: tuple[int, int] = DEFAULT_BATTLE_BAG_NEXT_PAGE_COORDS
+    story_milestones: tuple[tuple[int, tuple[str, ...], str, tuple[str, ...]], ...] = SINNOH_MILESTONES
+    home_town_map_id: int | None = 411
+    starter_indoor_map_ids: tuple[int, ...] = (412, 413, 414, 415, 416, 417)
+    map_frontier_avoid_y_min: dict[int, int] = field(
+        default_factory=lambda: dict(PEARL_MAP_FRONTIER_AVOID_Y_MIN)
+    )
+    map_stuck_hints: dict[int, tuple[dict[str, Any], ...]] = field(
+        default_factory=lambda: dict(PEARL_MAP_STUCK_HINTS)
+    )
 
     # RAM base pointer & relative offsets (defaults match pearl_usa_rev5)
     base_ptr_addr: int = 0x02106FC0
@@ -136,7 +192,7 @@ class GameProfile:
     party_data_offset: int = 0x02AC
     money_offset: int = 0x028C
     badges_offset: int = 0x0296
-    event_flags_offset: int = 0x11F0
+    event_flags_offset: int = 0x11F8
     event_flags_len: int = 356
     event_flags_raw_offset: int = 0x11F0
     story_flag_ids: dict[str, int] = field(
@@ -342,6 +398,11 @@ GAME_PROFILES: dict[str, GameProfile] = {
         region_name="Johto/Kanto",
         map_data_file="johto_maps.json",
         badge_names=JOHTO_KANTO_BADGES,
+        story_milestones=(),
+        home_town_map_id=None,
+        starter_indoor_map_ids=(),
+        map_frontier_avoid_y_min={},
+        map_stuck_hints={},
         base_ptr_addr=0x02111880,
         notes="Unverified placeholder for HeartGold USA Rev 0 (16 Johto/Kanto badges).",
     ),
@@ -356,6 +417,11 @@ GAME_PROFILES: dict[str, GameProfile] = {
         region_name="Johto/Kanto",
         map_data_file="johto_maps.json",
         badge_names=JOHTO_KANTO_BADGES,
+        story_milestones=(),
+        home_town_map_id=None,
+        starter_indoor_map_ids=(),
+        map_frontier_avoid_y_min={},
+        map_stuck_hints={},
         base_ptr_addr=0x02111880,
         notes="Unverified placeholder for SoulSilver USA Rev 0 (16 Johto/Kanto badges).",
     ),
@@ -372,6 +438,11 @@ GAME_PROFILES: dict[str, GameProfile] = {
         party_struct_size=220,
         badge_names=UNOVA_BADGES,
         battle_menu_coords={k: dict(v) for k, v in GEN5_BATTLE_MENU_COORDS.items()},
+        story_milestones=(),
+        home_town_map_id=None,
+        starter_indoor_map_ids=(),
+        map_frontier_avoid_y_min={},
+        map_stuck_hints={},
         base_ptr_addr=0x022349B4,
         notes="Unverified placeholder for Black USA Rev 0 (Gen 5, 220-byte party struct).",
     ),
@@ -388,6 +459,11 @@ GAME_PROFILES: dict[str, GameProfile] = {
         party_struct_size=220,
         badge_names=UNOVA_BADGES,
         battle_menu_coords={k: dict(v) for k, v in GEN5_BATTLE_MENU_COORDS.items()},
+        story_milestones=(),
+        home_town_map_id=None,
+        starter_indoor_map_ids=(),
+        map_frontier_avoid_y_min={},
+        map_stuck_hints={},
         base_ptr_addr=0x022349D4,
         notes="Unverified placeholder for White USA Rev 0 (Gen 5, 220-byte party struct).",
     ),
@@ -404,6 +480,11 @@ GAME_PROFILES: dict[str, GameProfile] = {
         party_struct_size=220,
         badge_names=UNOVA_BADGES,
         battle_menu_coords={k: dict(v) for k, v in GEN5_BATTLE_MENU_COORDS.items()},
+        story_milestones=(),
+        home_town_map_id=None,
+        starter_indoor_map_ids=(),
+        map_frontier_avoid_y_min={},
+        map_stuck_hints={},
         base_ptr_addr=0x0221E3EC,
         notes="Unverified placeholder for Black 2 USA Rev 0 (Gen 5, 220-byte party struct).",
     ),
@@ -420,6 +501,11 @@ GAME_PROFILES: dict[str, GameProfile] = {
         party_struct_size=220,
         badge_names=UNOVA_BADGES,
         battle_menu_coords={k: dict(v) for k, v in GEN5_BATTLE_MENU_COORDS.items()},
+        story_milestones=(),
+        home_town_map_id=None,
+        starter_indoor_map_ids=(),
+        map_frontier_avoid_y_min={},
+        map_stuck_hints={},
         base_ptr_addr=0x0221E42C,
         notes="Unverified placeholder for White 2 USA Rev 0 (Gen 5, 220-byte party struct).",
     ),

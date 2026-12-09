@@ -15,43 +15,15 @@ from __future__ import annotations
 from typing import Any
 
 from battle_engine import BattleAnalyzer
+from game_profiles import (
+    DEFAULT_BATTLE_BAG_ITEM_SLOT_COORDS,
+    DEFAULT_BATTLE_BAG_NEXT_PAGE_COORDS,
+    DEFAULT_BATTLE_BAG_POCKET_COORDS,
+    DEFAULT_BATTLE_BAG_USE_COORDS,
+    DEFAULT_MOVE_SLOT_COORDS,
+    DEFAULT_PARTY_SWITCH_COORDS,
+)
 from team_architect import TeamArchitect
-
-# Gen 4 Battle Bag bottom-screen pocket coordinates
-_POCKET_COORDS: dict[str, tuple[int, int]] = {
-    "medicine": (64, 56),
-    "status": (192, 56),
-    "battle_items": (64, 128),
-    "pokeballs": (192, 128),
-    "items": (64, 128),
-}
-
-# 6 item slots per Bag page (2 columns x 3 rows)
-_ITEM_SLOT_COORDS: tuple[tuple[int, int], ...] = (
-    (64, 48),
-    (192, 48),
-    (64, 96),
-    (192, 96),
-    (64, 144),
-    (192, 144),
-)
-
-_BAG_NEXT_PAGE_XY = (168, 168)
-_BAG_USE_BUTTON_XY = (128, 168)
-_DEFAULT_PARTY_COORDS: tuple[tuple[int, int], ...] = (
-    (64, 48),
-    (192, 48),
-    (64, 96),
-    (192, 96),
-    (64, 144),
-    (192, 144),
-)
-_DEFAULT_MOVE_COORDS: tuple[tuple[int, int], ...] = (
-    (68, 66),
-    (188, 66),
-    (68, 128),
-    (188, 128),
-)
 
 _BATTLE_TOOL_NAMES: frozenset[str] = frozenset({
     "throw_pokeball",
@@ -328,12 +300,14 @@ def battle_use_item(
     profile = getattr(ram, "profile", None)
     menu_coords = getattr(profile, "battle_menu_coords", None) or {}
     bag_xy = menu_coords.get("BAG", {"x": 45, "y": 160})
-    pocket_coords = getattr(profile, "battle_bag_pocket_coords", None) or _POCKET_COORDS
-    use_xy = getattr(profile, "battle_bag_use_coords", None) or _BAG_USE_BUTTON_XY
+    pocket_coords = getattr(profile, "battle_bag_pocket_coords", None) or DEFAULT_BATTLE_BAG_POCKET_COORDS
+    use_xy = getattr(profile, "battle_bag_use_coords", None) or DEFAULT_BATTLE_BAG_USE_COORDS
+    slot_coords = getattr(profile, "battle_bag_item_slot_coords", None) or DEFAULT_BATTLE_BAG_ITEM_SLOT_COORDS
+    next_page_xy = getattr(profile, "battle_bag_next_page_coords", None) or DEFAULT_BATTLE_BAG_NEXT_PAGE_COORDS
     pocket_xy = pocket_coords.get(pocket, (64, 56))
     page = item_idx // 6
     slot_in_page = item_idx % 6
-    slot_xy = _ITEM_SLOT_COORDS[slot_in_page]
+    slot_xy = slot_coords[slot_in_page]
 
     all_msgs: list[str] = []
     after = state
@@ -356,7 +330,7 @@ def battle_use_item(
         macros.tap_screen(pocket_xy[0], pocket_xy[1], hold_frames=6)
         macros._sleep_frames(8)
         for _ in range(page):
-            macros.tap_screen(_BAG_NEXT_PAGE_XY[0], _BAG_NEXT_PAGE_XY[1], hold_frames=6)
+            macros.tap_screen(next_page_xy[0], next_page_xy[1], hold_frames=6)
             macros._sleep_frames(8)
         macros.tap_screen(slot_xy[0], slot_xy[1], hold_frames=6)
         macros._sleep_frames(8)
@@ -367,7 +341,7 @@ def battle_use_item(
             party = getattr(cur, "party", None) or []
             tslot = int(target_slot) if target_slot is not None else int((cur.battle or {}).get("active_party_slot", 1))
             tslot = max(1, min(max(1, len(party)), tslot))
-            party_coords = getattr(profile, "party_switch_coords", None) or _DEFAULT_PARTY_COORDS
+            party_coords = getattr(profile, "party_switch_coords", None) or DEFAULT_PARTY_SWITCH_COORDS
             px, py = party_coords[tslot - 1]
             macros.tap_screen(int(px), int(py), hold_frames=6)
             macros._sleep_frames(8)
@@ -595,7 +569,9 @@ def battle_move(
 
     mslot = max(1, min(4, int(slot)))
     bmoves = (cur_state.battle or {}).get("moves") or []
-    tx, ty = _DEFAULT_MOVE_COORDS[mslot - 1]
+    profile = getattr(ram, "profile", None)
+    move_coords = getattr(profile, "move_slot_coords", None) or DEFAULT_MOVE_SLOT_COORDS
+    tx, ty = move_coords[mslot - 1]
     prev_pp: int | None = None
     for mv in bmoves:
         if int(mv.get("slot", 0)) == mslot:
@@ -869,7 +845,7 @@ def battle_switch(
         return macros.switch_pokemon(s)
 
     profile = getattr(ram, "profile", None)
-    party_coords = getattr(profile, "party_switch_coords", None) or _DEFAULT_PARTY_COORDS
+    party_coords = getattr(profile, "party_switch_coords", None) or DEFAULT_PARTY_SWITCH_COORDS
     sx, sy = party_coords[s - 1]
     all_msgs: list[str] = []
     after = state
@@ -934,7 +910,7 @@ def decide_move_learn(
         }
 
     profile = getattr(ram, "profile", None)
-    move_coords = getattr(profile, "move_slot_coords", None) or _DEFAULT_MOVE_COORDS
+    move_coords = getattr(profile, "move_slot_coords", None) or DEFAULT_MOVE_SLOT_COORDS
     mx, my = move_coords[slot - 1]
 
     macros.press_sequence(["A", "A"], hold_frames=4, delay_frames=8)

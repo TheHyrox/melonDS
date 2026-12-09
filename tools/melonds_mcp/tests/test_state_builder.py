@@ -1066,6 +1066,103 @@ def test_phase3_jubilife_oreburgh_quest_flags() -> None:
     print("[PASS] Phase 3 Jubilife & Oreburgh RAM quest flag tests")
 
 
+def test_phase4_map_graph_and_profile_boundaries() -> None:
+    import re
+    import game_profiles
+    from battle_controller import battle_move
+    from game_profiles import get_profile
+    from pokemon_pearl_ram import PearlGameState
+    from test_fixtures import _MCP_ROOT
+
+    data_dir = _MCP_ROOT / "data"
+    if str(data_dir) not in sys.path:
+        sys.path.insert(0, str(data_dir))
+    import build_map_graph
+
+    # 1. sinnoh_maps.json passes schema validation & reproducible normalization
+    sinnoh_path = data_dir / "sinnoh_maps.json"
+    raw = json.loads(sinnoh_path.read_text(encoding="utf-8"))
+    errors = build_map_graph.validate_map_graph(raw)
+    assert errors == [], f"sinnoh_maps.json schema errors: {errors[:5]}"
+
+    normalized = build_map_graph.normalize_map_graph(raw)
+    assert build_map_graph.validate_map_graph(normalized) == []
+    patched = build_map_graph.merge_patch(
+        raw,
+        {
+            "maps": {"999": "Test Zone"},
+            "graph": {"999": {"name": "Test Zone", "open_borders": [], "warps": []}},
+        },
+    )
+    assert build_map_graph.validate_map_graph(patched) == []
+    assert "999" in patched["maps"] and "999" in patched["graph"]
+
+    # 2. Zero Pearl map IDs or Pearl RAM offsets hardcoded in shared core modules
+    core_dir = _MCP_ROOT / "core"
+    pearl_map_re = re.compile(r"\b(?:342|411|412|413|414|415|416|417)\b")
+    pearl_off_re = re.compile(r"0x(?:02106FC0|11F0|11F8|229F0|24A5C|29C68)\b", re.IGNORECASE)
+    for mod_name in ("state_builder.py", "navigator.py", "battle_controller.py"):
+        txt = (core_dir / mod_name).read_text(encoding="utf-8")
+        assert not pearl_map_re.search(txt), f"Pearl map ID found in core/{mod_name}"
+        assert not pearl_off_re.search(txt), f"Pearl RAM offset found in core/{mod_name}"
+
+    # 3. SINNOH_MILESTONES lives in game_profiles and non-Sinnoh profiles stay isolated
+    assert hasattr(game_profiles, "SINNOH_MILESTONES")
+    for non_sinnoh in ("heartgold_usa_rev0", "black_usa_rev0"):
+        prof = get_profile(non_sinnoh)
+        assert prof.home_town_map_id is None
+        assert prof.starter_indoor_map_ids == ()
+        assert prof.map_stuck_hints == {}
+        assert prof.map_frontier_avoid_y_min == {}
+        assert prof.story_milestones == ()
+
+    # 4. battle_controller.battle_move reads touchscreen coordinates from profile adapter
+    tapped: list[tuple[int, int]] = []
+
+    class _StubMacros:
+        def tap_screen(self, x: int, y: int, hold_frames: int = 6) -> dict[str, Any]:
+            tapped.append((x, y))
+            return {"tapped": {"x": x, "y": y}}
+
+        def press_sequence(self, buttons: list[str], hold_frames: int = 4, delay_frames: int = 6) -> dict[str, Any]:
+            return {"pressed": buttons}
+
+        def _sleep_frames(self, frames: int) -> None:
+            pass
+
+    custom_prof = get_profile("pearl_usa_rev5")
+    custom_prof = game_profiles.GameProfile(
+        **{
+            **{f.name: getattr(custom_prof, f.name) for f in custom_prof.__dataclass_fields__.values()},
+            "move_slot_coords": ((11, 22), (33, 44), (55, 66), (77, 88)),
+        }
+    )
+    st_fight = PearlGameState(
+        game_loaded=True,
+        ui_state="battle",
+        battle={
+            "active": True,
+            "menu_state": "main",
+            "moves": [{"slot": 2, "name": "Ember", "pp": 25}],
+            "opponent": {"species": "Starly", "level": 3, "hp": 12, "max_hp": 12, "status": "OK"},
+        },
+    )
+    st_after = PearlGameState(game_loaded=True, ui_state="overworld", battle={"active": False})
+
+    class _SeqRam:
+        def __init__(self) -> None:
+            self.profile = custom_prof
+            self.calls = 0
+
+        def read_state(self) -> PearlGameState:
+            self.calls += 1
+            return st_fight if self.calls == 1 else st_after
+
+    bm_res = battle_move(_StubMacros(), _SeqRam(), slot=2, state=st_fight, max_attempts=1)
+    assert bm_res["used"] is True and (33, 44) in tapped, f"Expected custom move_slot_coords (33, 44), got {tapped}"
+    print("[PASS] Phase 4 map-graph schema & Gen 4/Gen 5 adapter boundary tests")
+
+
 def main() -> int:
     test_memory_store_and_library()
     test_watchdog_and_agent_loop()
@@ -1078,6 +1175,7 @@ def main() -> int:
     test_phase1_prompt_and_tool_schema_fixes()
     test_phase2_dedup_and_boundaries()
     test_phase3_jubilife_oreburgh_quest_flags()
+    test_phase4_map_graph_and_profile_boundaries()
     return 0
 
 

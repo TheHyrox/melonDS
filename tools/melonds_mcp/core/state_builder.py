@@ -15,6 +15,7 @@ from typing import Any
 from action_macros import VALID_DIRECTIONS, ActionMacros
 from battle_controller import can_capture_pokemon, filter_battle_tools
 from battle_engine import BattleAnalyzer
+from game_profiles import SINNOH_MILESTONES, GameProfile, get_profile
 from library import GameLibrary
 from map_tiers import map_tier
 from memory_store import MemoryStore
@@ -406,21 +407,15 @@ Before every turn, you receive:
 - In towns/overworld, use `heal_at_pokemon_center()`, `buy_items_at_mart(item_index, quantity)`, `use_field_hm(direction)`, and `type_name(name)` / `choose_starter(starter)` during intro setup.
 - Keep your internal reasoning brief (1–3 short sentences) and ALWAYS call a tool immediately."""
 
-# Sinnoh progression milestones keyed by (max_badges, map_prefixes) -> (objective, wrong_dirs)
-SINNOH_MILESTONES: list[tuple[int, tuple[str, ...], str, tuple[str, ...]]] = [
-    (0, ("Twinleaf Town", "Twinleaf House", "Player's House", "Rival's House"),
-     "Exit Twinleaf Town heading NORTH (Up) to Route 201.", ("south",)),
-    (0, ("Route 201", "Lake Verity"),
-     "Walk EAST (Right) on Route 201 to reach Sandgem Town (West is Lake Verity, a dead end after the starter).", ("west",)),
-    (0, ("Sandgem Town", "Professor Rowan's Lab"),
-     "Visit Professor Rowan's Lab / Poké Mart in Sandgem Town, then head NORTH (Up) onto Route 202.", ("south",)),
-    (0, ("Route 202",),
-     "Push NORTH (Up) through Route 202 to reach Jubilife City.", ("south",)),
-    (0, ("Jubilife City", "Jubilife TV", "Trainers' School", "Pokétch Co."),
-     "Get the Pokétch in Jubilife City, then head EAST (Right) to Route 203 -> Oreburgh Gate -> Oreburgh City.", ("west",)),
-    (0, ("Route 203", "Oreburgh Gate"),
-     "Head EAST (Right) through Route 203 and Oreburgh Gate to reach Oreburgh City (1st Gym).", ("west",)),
-]
+def _profile_for_state(state: Any) -> GameProfile:
+    """Resolve the active GameProfile for `state`, defaulting to `pearl_usa_rev5`."""
+    pid = getattr(state, "profile_id", None) if state is not None else None
+    if pid:
+        try:
+            return get_profile(str(pid))
+        except KeyError:
+            pass
+    return get_profile("pearl_usa_rev5")
 
 
 def _get_quest_statuses(state: PearlGameState | Any) -> tuple[str, str]:
@@ -476,7 +471,8 @@ def _milestone_hint(state: PearlGameState | None) -> str | None:
         if not isinstance(m_flags, dict) or not m_flags.get("roark_left_mine"):
             return "Find Roark inside Oreburgh Mine (south of Oreburgh City) so he returns to Oreburgh Gym."
         return "Roark has returned! Challenge Oreburgh Gym to earn the Coal Badge."
-    for max_b, prefixes, obj, _ in SINNOH_MILESTONES:
+    milestones = _profile_for_state(state).story_milestones
+    for max_b, prefixes, obj, _ in milestones:
         if badges <= max_b and any(mname.startswith(p) for p in prefixes):
             return obj
     return None
@@ -510,7 +506,7 @@ def _is_poisoned_goal(current_goal: str, sub_goal: str, state: PearlGameState | 
     if state is not None and state.game_loaded:
         badges = len(state.overworld.get("badges") or [])
         mname = str(state.overworld.get("map_name") or "")
-        for max_b, prefixes, _, bad_dirs in SINNOH_MILESTONES:
+        for max_b, prefixes, _, bad_dirs in _profile_for_state(state).story_milestones:
             if badges <= max_b and any(mname.startswith(p) for p in prefixes):
                 if any(bd in combined for bd in bad_dirs) and ("exit" in combined or "reach" in combined or "head" in combined):
                     return True
@@ -780,8 +776,9 @@ def build_turn_prompt(
         if blocked_dirs:
             lines.append(f"Blocked Adjacent: {', '.join(blocked_dirs)} | Open Adjacent: {', '.join(open_dirs) or 'none'}")
         frontier_avoid: set[tuple[int, int]] = set(ledge_by_pos.keys())
-        if int(cur_map) == 342:
-            frontier_avoid |= {(x, y) for x in range(px - 30, px + 31) for y in range(864, py + 31)}
+        y_min = _profile_for_state(state).map_frontier_avoid_y_min.get(int(cur_map))
+        if y_min is not None:
+            frontier_avoid |= {(x, y) for x in range(px - 30, px + 31) for y in range(int(y_min), py + 31)}
         frontier = _find_nearest_frontier((px, py), visited, blocked, max_radius=30, avoid=frontier_avoid)
         if frontier is not None:
             lines.append(f"Suggested Unexplored Tile: navigate_to(x={frontier[0]}, y={frontier[1]})")
@@ -919,11 +916,16 @@ def build_turn_prompt(
         unvisited_borders = [b for b in open_borders if int(b["target_map_id"]) not in visited_maps]
         warps = state.map_events.get("warps") or []
         unvisited_warps = [w for w in warps if int(w["dest_map_id"]) not in visited_maps]
-        if int(cur_map) == 342 and int(state.overworld.get("y", 860)) > 856:
-            lines.extend([
-                "",
-                "[HINT: You are in the southern entrance corridor of Route 201 (trees block East/West until y<=855). Push NORTH (Up) first until y<=855, then call go_to_connected_map(target_map_name=\"Sandgem Town\")!]",
-            ])
+        profile = _profile_for_state(state)
+        map_hints = profile.map_stuck_hints.get(int(cur_map), ())
+        cur_y = int(state.overworld.get("y", 0))
+        y_hint = next(
+            (h["hint"] for h in map_hints if "min_y" in h and cur_y >= int(h["min_y"])),
+            None,
+        )
+        fallback_hint = next((h["hint"] for h in map_hints if "min_y" not in h), None)
+        if y_hint:
+            lines.extend(["", y_hint])
         elif unvisited_borders:
             b0 = max(unvisited_borders, key=lambda b: map_tier(int(b["target_map_id"])))
             lines.extend([
@@ -937,20 +939,16 @@ def build_turn_prompt(
                 "",
                 f"[HINT: You are losing score to loop penalties on this map. Call enter_building(building_name=\"{bname}\") to explore unvisited {bname}!]",
             ])
-        elif int(cur_map) == 411:
-            lines.extend([
-                "",
-                "[HINT: All houses in Twinleaf Town are already visited. Do NOT re-enter house doors — call go_to_connected_map(target_map_name=\"Route 201\") to head NORTH!]",
-            ])
-        elif int(cur_map) == 342:
-            lines.extend([
-                "",
-                "[HINT: You are on Route 201 (Map 342). Call go_to_connected_map(target_map_name=\"Sandgem Town\") to head EAST!]",
-            ])
-        elif warps and int(cur_map) in (412, 413, 414, 415, 416, 417):
+        elif fallback_hint:
+            lines.extend(["", fallback_hint])
+        elif warps and int(cur_map) in profile.starter_indoor_map_ids:
+            home_id = profile.home_town_map_id
             exit_w = sorted(
                 warps,
-                key=lambda w: (0 if int(w["dest_map_id"]) == 411 else 1, -len(memory.get_visited_tiles(int(w["dest_map_id"])))),
+                key=lambda w: (
+                    0 if (home_id is not None and int(w["dest_map_id"]) == int(home_id)) else 1,
+                    -len(memory.get_visited_tiles(int(w["dest_map_id"]))),
+                ),
             )[0]
             dest_label = exit_w.get("dest_map_name", exit_w["dest_map_id"])
             lines.extend([
